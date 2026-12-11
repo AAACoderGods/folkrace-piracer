@@ -647,6 +647,13 @@ class DepthCamera:
         self._stereo_first_logged = False
         self._stereo_empty_streak = 0
         self._stereo_empty_warned = False
+        record_dir = str(getattr(self.config, "stereo_record_dir", "") or "")
+        if record_dir:
+            logging.info(
+                "stereo: debug recording enabled: directory=%s (every %d frames, max %d)",
+                os.path.abspath(record_dir),
+                max(1, int(self.config.stereo_record_every)),
+                max(0, int(self.config.stereo_record_max)))
         self._stereo_thread = threading.Thread(
             target=self._stereo_sampler_loop,
             name="stereo-sampler", daemon=True)
@@ -922,6 +929,8 @@ class DepthCamera:
             return
 
         last_frame = None
+        last_frame_time = time.monotonic()
+        no_frame_warned = False
 
         while not event.is_set():
             started = time.monotonic()
@@ -942,6 +951,8 @@ class DepthCamera:
 
             if frame is not None and frame is not last_frame:
                 last_frame = frame
+                last_frame_time = time.monotonic()
+                no_frame_warned = False
                 eye_w = frame.shape[1] // 2 if frame.ndim >= 2 else 0
                 real_scale = self._scale_for_eye_width(scale, eye_w)
                 depth = self._stereo_frame_to_depth(frame, real_scale)
@@ -990,6 +1001,15 @@ class DepthCamera:
                         "Fast-StereoNet" if self._using_fast_stereonet else "SGBM/BM",
                         valid_ratio * 100.0, median_mm)
 
+            elif (getattr(self.config, "stereo_record_dir", "")
+                  and not no_frame_warned
+                  and time.monotonic() - last_frame_time >= 5.0):
+                logging.warning(
+                    "stereo: no fresh camera frame reached the sampler for 5 seconds; "
+                    "debug recording cannot produce files. Check camera capture and "
+                    "the shared stereo frame source.")
+                no_frame_warned = True
+
             elapsed = time.monotonic() - started
             remaining = period - elapsed
             if remaining > 0:
@@ -1005,12 +1025,15 @@ class DepthCamera:
             self._record_seen = getattr(self, "_record_seen", 0) + 1
             saved = getattr(self, "_record_saved", 0)
             every = max(1, int(self.config.stereo_record_every))
-            if saved >= int(self.config.stereo_record_max) or self._record_seen % every:
+            max_saved = max(0, int(self.config.stereo_record_max))
+            if saved >= max_saved or self._record_seen % every:
                 return
             os.makedirs(out_dir, exist_ok=True)
             name = f"{saved:05d}.jpg"
-            cv2.imwrite(os.path.join(out_dir, name), frame,
-                        [int(cv2.IMWRITE_JPEG_QUALITY), 95])
+            image_path = os.path.join(out_dir, name)
+            if not cv2.imwrite(image_path, frame,
+                               [int(cv2.IMWRITE_JPEG_QUALITY), 95]):
+                raise OSError(f"OpenCV failed to write {image_path}")
             obstacle = self.measure_obstacle_mm(depth) if depth is not None else None
             median_mm = 0.0
             if depth is not None and valid_count:
@@ -1028,9 +1051,14 @@ class DepthCamera:
             self._record_saved = saved + 1
             if self._record_saved == 1:
                 logging.info("stereo: recording debug frames to %s (every %d, max %d)",
-                             out_dir, every, int(self.config.stereo_record_max))
+                             os.path.abspath(out_dir), every, max_saved)
         except Exception as e:
-            logging.debug("stereo: record failed (non-critical): %s", e)
+            if not getattr(self, "_record_error_logged", False):
+                logging.warning(
+                    "stereo: debug recording failed for %s: %s. "
+                    "Check the path, free space, and write permissions.",
+                    os.path.abspath(out_dir), e)
+                self._record_error_logged = True
 
     def _capture_stereo(self):
         """Return the cached depth frame from the sampler thread."""

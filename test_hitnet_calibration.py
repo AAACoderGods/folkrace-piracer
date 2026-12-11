@@ -1,3 +1,5 @@
+import os
+import tempfile
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -72,6 +74,41 @@ class HitNetCalibrationTests(unittest.TestCase):
                 np.zeros((8, 16, 3), dtype=np.uint8), 1000.0)
 
         np.testing.assert_allclose(depth, 10.0)
+
+    def test_record_saves_frame_and_index(self):
+        with tempfile.TemporaryDirectory() as out_dir:
+            cam = DepthCamera.__new__(DepthCamera)
+            cam.config = SimpleNamespace(
+                stereo_record_dir=out_dir,
+                stereo_record_every=1,
+                stereo_record_max=3,
+            )
+            cam._using_fast_stereonet = True
+            frame = np.zeros((8, 16, 3), dtype=np.uint8)
+            with patch.object(cv2, "imwrite", return_value=True):
+                cam._maybe_record(frame, None, 0)
+
+            with open(os.path.join(out_dir, "index.csv"), encoding="utf-8") as file:
+                contents = file.read()
+            self.assertIn("00000.jpg", contents)
+            self.assertEqual(cam._record_saved, 1)
+
+    def test_record_warns_if_opencv_cannot_write_frame(self):
+        with tempfile.TemporaryDirectory() as out_dir:
+            cam = DepthCamera.__new__(DepthCamera)
+            cam.config = SimpleNamespace(
+                stereo_record_dir=out_dir,
+                stereo_record_every=1,
+                stereo_record_max=3,
+            )
+            frame = np.zeros((8, 16, 3), dtype=np.uint8)
+            with patch.object(cv2, "imwrite", return_value=False), \
+                    self.assertLogs(level="WARNING") as logs:
+                cam._maybe_record(frame, None, 0)
+
+            self.assertIn("debug recording failed", logs.output[0])
+            self.assertFalse(os.path.exists(os.path.join(out_dir, "index.csv")))
+            self.assertEqual(getattr(cam, "_record_saved", 0), 0)
 
 
 if __name__ == "__main__":
