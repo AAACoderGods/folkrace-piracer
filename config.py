@@ -313,7 +313,7 @@ class DepthCameraConfig:
     # 画面中位距离）。拷回电脑后可用同一份代码离线重放，不用再靠实车肉眼判断。
     # 最多存 stereo_record_max 张，防止写满 SD 卡。空串 = 关闭。
     stereo_record_dir: str = "stereo_record_1200mm"
-    stereo_record_every: int = 3
+    stereo_record_every: int = 1
     stereo_record_max: int = 400
     # Optional explicit input size. 0 means "use the model's declared input size".
     # If the model has dynamic input size, the current frame size is used.

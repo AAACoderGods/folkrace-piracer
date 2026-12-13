@@ -1,4 +1,5 @@
 import os
+import threading
 import tempfile
 import unittest
 from types import SimpleNamespace
@@ -8,6 +9,7 @@ import cv2
 import numpy as np
 
 from depth_camera import DepthCamera
+from config import DepthCameraConfig
 from test_hitnet_debug import _fit_calibration
 
 
@@ -131,6 +133,48 @@ class HitNetCalibrationTests(unittest.TestCase):
 
             self.assertIn("recording limit reached", logs.output[0])
 
+    def test_start_creates_record_directory_before_camera_is_available(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            record_dir = os.path.join(temp_dir, "stereo_record")
+            config = DepthCameraConfig()
+            config.backend = "stereo"
+            config.stereo_record_dir = record_dir
+            cam = DepthCamera(config)
+
+            with patch.object(cam, "_start_stereo", return_value=False), \
+                    self.assertLogs(level="INFO") as logs:
+                cam.start()
+
+            self.assertTrue(os.path.isdir(record_dir))
+            self.assertTrue(any("debug recording configured" in line for line in logs.output))
+            self.assertEqual(cam.backend, "mock")
+
+    def test_stop_waits_for_stereo_inference_after_initial_timeout(self):
+        class InferenceThread:
+            def __init__(self):
+                self.joins = []
+                self.alive = True
+
+            def join(self, timeout=None):
+                self.joins.append(timeout)
+                if timeout is None:
+                    self.alive = False
+
+            def is_alive(self):
+                return self.alive
+
+        cam = DepthCamera.__new__(DepthCamera)
+        cam._stereo_stop_event = threading.Event()
+        cam._stereo_thread = InferenceThread()
+        cam._stereo_lock = threading.Lock()
+        cam._pipeline = None
+        cam._uvc_lock = threading.Lock()
+        cam._uvc = None
+        with self.assertLogs(level="WARNING") as logs:
+            cam.stop()
+
+        self.assertIn("still processing a frame", logs.output[0])
+        self.assertEqual(cam._stereo_thread, None)
 
 if __name__ == "__main__":
     unittest.main()

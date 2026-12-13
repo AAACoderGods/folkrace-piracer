@@ -189,6 +189,20 @@ class DepthCamera:
         requested = (self.config.backend or "mock").lower()
 
         if requested == "stereo":
+            record_dir = str(getattr(self.config, "stereo_record_dir", "") or "")
+            if record_dir:
+                try:
+                    os.makedirs(record_dir, exist_ok=True)
+                    logging.info(
+                        "stereo: debug recording configured: directory=%s "
+                        "(every %d frames, max %d)",
+                        os.path.abspath(record_dir),
+                        max(1, int(self.config.stereo_record_every)),
+                        max(0, int(self.config.stereo_record_max)))
+                except OSError as e:
+                    logging.warning(
+                        "stereo: cannot create debug recording directory %s: %s",
+                        os.path.abspath(record_dir), e)
             if not _CV2_AVAILABLE:
                 logging.warning("Depth camera: 'stereo' requested but OpenCV is not "
                                 "installed. pip install opencv-python")
@@ -279,6 +293,11 @@ class DepthCamera:
             self._stereo_stop_event.set()
         if self._stereo_thread is not None:
             self._stereo_thread.join(timeout=5.0)
+            if self._stereo_thread.is_alive():
+                logging.warning(
+                    "stereo: sampler is still processing a frame after shutdown was "
+                    "requested; waiting for inference to finish before releasing resources")
+                self._stereo_thread.join()
             self._stereo_thread = None
         self._stereo_stop_event = None
         self._stereo_external = False
