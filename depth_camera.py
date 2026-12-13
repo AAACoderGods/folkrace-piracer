@@ -931,6 +931,7 @@ class DepthCamera:
         last_frame = None
         last_frame_time = time.monotonic()
         no_frame_warned = False
+        sampler_error_logged = False
 
         while not event.is_set():
             started = time.monotonic()
@@ -947,12 +948,15 @@ class DepthCamera:
                     if ok and raw is not None:
                         frame = raw
             except Exception as e:
-                logging.debug("stereo: sampler read failed: %s", e)
+                if not sampler_error_logged:
+                    logging.warning("stereo: sampler read failed: %s", e)
+                    sampler_error_logged = True
 
             if frame is not None and frame is not last_frame:
                 last_frame = frame
                 last_frame_time = time.monotonic()
                 no_frame_warned = False
+                sampler_error_logged = False
                 eye_w = frame.shape[1] // 2 if frame.ndim >= 2 else 0
                 real_scale = self._scale_for_eye_width(scale, eye_w)
                 depth = self._stereo_frame_to_depth(frame, real_scale)
@@ -1026,11 +1030,23 @@ class DepthCamera:
             saved = getattr(self, "_record_saved", 0)
             every = max(1, int(self.config.stereo_record_every))
             max_saved = max(0, int(self.config.stereo_record_max))
-            if saved >= max_saved or self._record_seen % every:
+            if self._record_seen % every:
                 return
             os.makedirs(out_dir, exist_ok=True)
-            name = f"{saved:05d}.jpg"
-            image_path = os.path.join(out_dir, name)
+            while saved < max_saved:
+                name = f"{saved:05d}.jpg"
+                image_path = os.path.join(out_dir, name)
+                if not os.path.exists(image_path):
+                    break
+                saved += 1
+            if saved >= max_saved:
+                if not getattr(self, "_record_limit_logged", False):
+                    logging.warning(
+                        "stereo: debug recording limit reached (%d frames) in %s",
+                        max_saved, os.path.abspath(out_dir))
+                    self._record_limit_logged = True
+                self._record_saved = saved
+                return
             if not cv2.imwrite(image_path, frame,
                                [int(cv2.IMWRITE_JPEG_QUALITY), 95]):
                 raise OSError(f"OpenCV failed to write {image_path}")
