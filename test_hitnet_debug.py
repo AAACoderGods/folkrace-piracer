@@ -24,6 +24,8 @@ import numpy as np
 from config import DepthCameraConfig
 from depth_camera import DepthCamera
 
+MIN_CALIBRATION_MEAN_LUMA = 12.0
+
 
 def _center_disparity(disparity):
     h, w = disparity.shape
@@ -36,6 +38,11 @@ def _center_disparity(disparity):
     median = float(np.median(stable))
     mad = float(np.median(np.abs(stable - median)))
     return median, mad, float(valid.size / roi.size)
+
+
+def _eye_mean_luma(image):
+    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+    return float(np.mean(gray))
 
 
 def _fit_calibration(samples):
@@ -95,6 +102,14 @@ def _calibration_samples(csv_path, cam, swap_eyes):
             left, right = _load_frame(frame_path)
             if left.shape != right.shape:
                 raise ValueError(f"第 {line} 行左右图尺寸不一致：{left.shape} / {right.shape}")
+            left_luma = _eye_mean_luma(left)
+            right_luma = _eye_mean_luma(right)
+            if min(left_luma, right_luma) < MIN_CALIBRATION_MEAN_LUMA:
+                print(
+                    f"跳过 {os.path.basename(frame_path)}：图像太暗 "
+                    f"(left={left_luma:.1f}, right={right_luma:.1f}，"
+                    f"要求两眼均 >= {MIN_CALIBRATION_MEAN_LUMA:.0f}/255)")
+                continue
             eye_widths.add(left.shape[1])
             disparity = _infer_disparity(cam, left, right, swap_eyes)
             median, mad, valid_ratio = _center_disparity(disparity)
@@ -155,7 +170,7 @@ def main():
         model_w = cam._fast_stereonet_input_width or eye_w
         print(f"\nHITNet 标定拟合 R²={r_squared:.4f}")
         print("将以下两项写入 config.py 的 DepthCameraConfig：")
-        print(f"  stereo_scale_mm_px = {scale_model * cfg.stereo_width / model_w:.2f}")
+        print(f"  stereo_fast_stereonet_scale_mm_px = {scale_model * cfg.stereo_width / model_w:.2f}")
         print(f"  stereo_fast_stereonet_offset_px = {offset:.4f}")
         print("标定点预测误差：")
         for distance, measured in samples:
@@ -176,7 +191,11 @@ def main():
     model_w = cam._fast_stereonet_input_width or eye_w
     disparity = _infer_disparity(cam, left, right, args.swap_eyes)
     median, mad, valid_ratio = _center_disparity(disparity)
-    scale = cam._scale_for_eye_width(cam._stereo_effective_scale(), eye_w)
+    configured_fast_scale = float(cfg.stereo_fast_stereonet_scale_mm_px)
+    if configured_fast_scale > 0.0:
+        scale = cam._scale_for_eye_width(configured_fast_scale, eye_w)
+    else:
+        scale = cam._scale_for_eye_width(cam._stereo_effective_scale(), eye_w)
     scale_model = scale * model_w / eye_w
     offset = float(cfg.stereo_fast_stereonet_offset_px)
     estimate = scale_model / (median - offset) if median > offset else float("inf")

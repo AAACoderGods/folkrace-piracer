@@ -918,7 +918,13 @@ class DepthCamera:
         if fast_stereonet_disparity:
             model_w = self._fast_stereonet_input_width or eye_w
             if eye_w > 0 and model_w > 0:
-                depth_scale = scale * (float(model_w) / float(eye_w))
+                fast_scale = float(getattr(
+                    self.config, "stereo_fast_stereonet_scale_mm_px", 0.0))
+                if np.isfinite(fast_scale) and fast_scale > 0.0:
+                    fast_scale = self._scale_for_eye_width(fast_scale, eye_w)
+                else:
+                    fast_scale = scale
+                depth_scale = fast_scale * (float(model_w) / float(eye_w))
             offset = float(getattr(self.config, "stereo_fast_stereonet_offset_px", 0.0))
             if np.isfinite(offset) and offset != 0.0:
                 disparity = disparity - offset

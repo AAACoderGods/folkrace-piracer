@@ -10,7 +10,7 @@ import numpy as np
 
 from depth_camera import DepthCamera
 from config import DepthCameraConfig
-from test_hitnet_debug import _fit_calibration
+from test_hitnet_debug import MIN_CALIBRATION_MEAN_LUMA, _eye_mean_luma, _fit_calibration
 
 
 class HitNetCalibrationTests(unittest.TestCase):
@@ -29,11 +29,20 @@ class HitNetCalibrationTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             _fit_calibration([(500.0, 40.0), (1000.0, 20.0)])
 
+    def test_detects_near_black_calibration_frame(self):
+        black = np.zeros((8, 8, 3), dtype=np.uint8)
+        normally_exposed = np.full((8, 8, 3), 128, dtype=np.uint8)
+
+        self.assertLess(_eye_mean_luma(black), MIN_CALIBRATION_MEAN_LUMA)
+        self.assertGreater(_eye_mean_luma(normally_exposed), MIN_CALIBRATION_MEAN_LUMA)
+
     def test_applies_hitnet_offset_and_model_resolution_scale(self):
         cam = DepthCamera.__new__(DepthCamera)
         cam.config = SimpleNamespace(
             stereo_swap_eyes=False,
+            stereo_width=8,
             stereo_median_blur=0,
+            stereo_fast_stereonet_scale_mm_px=2000.0,
             stereo_fast_stereonet_offset_px=1.0,
         )
         cam._using_fast_stereonet = True
@@ -43,7 +52,7 @@ class HitNetCalibrationTests(unittest.TestCase):
 
         depth = cam._stereo_frame_to_depth(np.zeros((8, 16, 3), dtype=np.uint8), 1000.0)
 
-        np.testing.assert_allclose(depth, 125.0)
+        np.testing.assert_allclose(depth, 250.0)
 
     def test_sgbm_fallback_keeps_native_scale_when_hitnet_fails(self):
         class Matcher:
