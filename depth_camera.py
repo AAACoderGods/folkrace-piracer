@@ -412,12 +412,30 @@ class DepthCamera:
 
         gw = max(1, min(int(self.config.ui_grid_width), w))
         gh = max(1, min(int(self.config.ui_grid_height), h))
-        ys = np.clip(np.arange(gh) * h // gh, 0, h - 1)
-        xs = np.clip(np.arange(gw) * w // gw, 0, w - 1)
-        cells = np.asarray(depth_frame[np.ix_(ys, xs)], dtype=np.float32)
-
-        valid = (cells >= self.config.min_depth_mm) & (cells <= self.config.max_depth_mm)
-        cells = np.where(valid, cells, 0.0)
+        depth = np.asarray(depth_frame, dtype=np.float32)
+        if h % gh == 0 and w % gw == 0:
+            block_h, block_w = h // gh, w // gw
+            blocks = depth.reshape(gh, block_h, gw, block_w).transpose(
+                0, 2, 1, 3).reshape(gh, gw, -1)
+            valid = (np.isfinite(blocks)
+                     & (blocks >= self.config.min_depth_mm)
+                     & (blocks <= self.config.max_depth_mm))
+            cells = np.ma.median(
+                np.ma.array(blocks, mask=~valid), axis=-1).filled(0.0)
+        else:
+            cells = np.zeros((gh, gw), dtype=np.float32)
+            for gy in range(gh):
+                y0, y1 = gy * h // gh, (gy + 1) * h // gh
+                for gx in range(gw):
+                    x0, x1 = gx * w // gw, (gx + 1) * w // gw
+                    patch = depth[y0:y1, x0:x1]
+                    valid = patch[
+                        np.isfinite(patch)
+                        & (patch >= self.config.min_depth_mm)
+                        & (patch <= self.config.max_depth_mm)
+                    ]
+                    if valid.size:
+                        cells[gy, gx] = float(np.median(valid))
         return {
             "w": int(gw),
             "h": int(gh),

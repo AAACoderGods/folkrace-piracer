@@ -36,6 +36,22 @@ class HitNetCalibrationTests(unittest.TestCase):
         self.assertLess(_eye_mean_luma(black), MIN_CALIBRATION_MEAN_LUMA)
         self.assertGreater(_eye_mean_luma(normally_exposed), MIN_CALIBRATION_MEAN_LUMA)
 
+    def test_depth_grid_uses_cell_median_not_a_single_outlier(self):
+        cam = DepthCamera.__new__(DepthCamera)
+        cam.config = SimpleNamespace(
+            ui_grid_width=2,
+            ui_grid_height=2,
+            min_depth_mm=150.0,
+            max_depth_mm=5000.0,
+        )
+        depth = np.full((20, 20), 1000.0, dtype=np.float32)
+        depth[0, 0] = 1350.0
+        depth[10, 10] = 760.0
+
+        grid = cam.depth_grid(depth)
+
+        self.assertEqual(grid["mm"], [1000, 1000, 1000, 1000])
+
     def test_applies_hitnet_offset_and_model_resolution_scale(self):
         cam = DepthCamera.__new__(DepthCamera)
         cam.config = SimpleNamespace(
