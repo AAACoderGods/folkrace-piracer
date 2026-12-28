@@ -128,11 +128,10 @@ class DepthCameraConfig:
     camera can drop off the USB bus, run out of frames, or be missing entirely,
     and none of those should stop the car from following the line.
 
-    Front is where the depth camera earns its place: sensors.py covers the sides
-    with ultrasonic/IR, and nothing there looks directly ahead.
+    Front is where the depth camera earns its place: sensors.py only looks behind.
     """
-    # Master switch. --allow-depth-camera is what normally flips this.
-    enable_depth: bool = False
+    # Master switch: forward ranging, emergency stop and recovery.
+    enable_depth: bool = True
 
     # Backend to use: "stereo", "decxin", "realsense", or "mock".
     backend: str = "stereo"
@@ -161,15 +160,11 @@ class DepthCameraConfig:
     # half, right eye = right half. The frame is shared with camera.py, so
     # SGBM works on the native, un-squashed pair.
     #
-    # Disparity comes back as horizontal pixel shift; depth is then
-    #     depth_mm = scale_mm_px / disparity_px
-    # so stereo *must* be calibrated before it can report millimetres.
-    #
-    # For SGBM, test_stereo_calib.py measures the number: put a high-contrast
-    # target at a known distance, run
-    #     python3 test_stereo_calib.py --distance 1000
-    # For HITNet, use test_hitnet_debug.py with frames captured at 3+ known
-    # distances; it fits both stereo_scale_mm_px and the HITNet disparity offset.
+    # The lenses are not parallel, so depth needs a scale AND an offset:
+    #     depth_mm = scale / (disparity - disparity_at_infinity)
+    # Calibrating the scale alone at one distance is wrong at every other one.
+    # Fit both from frames at 3+ known distances:
+    #     python3 test_stereo_calib.py --calibration-csv calibration.csv
     # ------------------------------------------------------------------
 
     # 单眼分辨率（深度计算用）。
@@ -178,40 +173,25 @@ class DepthCameraConfig:
     stereo_width: int = 640
     stereo_height: int = 480
 
-    # 视差计算的频率上限。SGBM 比原来的 StereoBM 慢，但在这个尺寸上 640x480
-    # 单次约 20-30ms（Pi 4 单核），跑满 30 Hz 会吃掉一个核并拖慢 PID，
-    # 10 Hz 对前方障碍检测足够。与 camera 的采集率解耦：camera 每帧更新原始帧，
+    # 视差计算的频率上限。与 camera 的采集率解耦：camera 每帧更新原始帧，
     # sampler 按这个频率取最新一帧。
     stereo_target_fps: int = 10
 
-    # Calibration, in mm * px. This is the ONE number to measure, and it is
-    # exactly focal_px * baseline_mm.
-    #
-    # IMPORTANT: this value is tied to the eye resolution in stereo_width. If
-    # the resolution changes, the same target at the same distance produces a
-    # different disparity and the scale MUST be re-measured. depth_camera.py
-    # scales this number linearly with the real eye width as a safety net, but
-    # a wrong baseline would still be wrong.
-    #
-    # 39074 是从旧值 26375（432x320 单眼）按宽度线性推算的 640 宽单眼等效值，
-    # 用作 SGBM/BM 的 scale；HITNet 有独立的标定 scale。
-    #
-    # A scale of 0 means "not calibrated": the stereo backend refuses to start
-    # and falls back to mock. That is deliberate, not a bug.
-    stereo_scale_mm_px: float = 39074.0
+    # 标定值，单位 mm*px，对应 stereo_width 宽度（即 focal_px * baseline_mm）。
+    # 实际眼宽不同时按宽度线性换算。0 = 未标定，stereo 后端会拒绝启动并回退 mock。
+    stereo_scale_mm_px: float = 33153.26
+
+    # 镜头偏移，与 scale 一起由 stereo_record_* 的 2560x1080 帧拟合。
+    # 无穷远处的视差 / 单眼宽度。负数表示两镜头略微内斜。
+    stereo_infinity_disparity_ratio: float = -0.0244
+    # 同一点在左眼比右眼低多少 / 画面高度（1080 高时约 5 px）。
+    stereo_vertical_offset_ratio: float = 0.0047
 
     # Physical alternative to the measured scale: if the module's datasheet
     # gives the lens focal length (pixels) and the baseline (mm), the product
     # is the same number. Only used when stereo_scale_mm_px is 0.
     stereo_focal_px: float = 0.0
     stereo_baseline_mm: float = 0.0
-
-    # 用 StereoSGBM 而不是 StereoBM。
-    #
-    # BM 对噪声极敏感：低光或者纹理少的场景（白墙、天花板）下，有效像素比会
-    # 掉到个位数，表现为"深度经常读不出"。SGBM 用平滑代价聚合，在这种场景下
-    # 能保留大量有效点，代价是慢 3-5 倍。
-    stereo_use_sgbm: bool = True
 
     # SGBM 的算法变体，取值 "sgbm" / "3way" / "hh" / "hh4"。
     #
@@ -221,25 +201,18 @@ class DepthCameraConfig:
     #   "hh"   - 高质量模式，慢 3 倍以上
     #   "hh4"  - 4.4+ 才有的高质量快变体
     #
-    # Pi 4 上 640x480 + 192 disparity 的组合，用 "3way" 大约 80-120ms/帧，
-    # stereo_target_fps=10 基本能跑满。如果 CPU 吃紧，改回 "sgbm"。
+    # CPU 吃紧时改回 "sgbm"。
     stereo_sgbm_mode: str = "3way"
 
-    # Stereo matching parameters.
+    # 匹配参数。匹配固定在单眼 320x240 上进行（见 stereo_match.py），
+    # 下面的像素值都按这个尺寸理解。
     #
-    # num_disparities must be divisible by 16; it is the widest pixel shift the
-    # matcher searches, so it sets the CLOSEST distance the guard can resolve:
-    #     closest_mm = scale_mm_px / (num_disparities - 1)
-    # 在 640x480 单眼 + scale=39074 下，192 对应最近约 204mm，比
-    # emergency_stop_mm=300 留出 100mm 缓冲。
-    # 如果实测 scale 更大（比如 50000），直接改大这个值——否则近处会读不出。
-    stereo_num_disparities: int = 192
+    # 视差搜索范围，必须是 16 的倍数，决定最近能测多近：128 约对应 0.15 米，
+    # 给 emergency_stop_mm=300 留足余量。
+    stereo_num_disparities: int = 128
 
-    # block_size must be odd. Larger smooths noise but blurs thin obstacles.
-    stereo_block_size: int = 15
-
-    # SGBM 的最小视差（pixel）。通常 0 即可。
-    stereo_min_disparity: int = 0
+    # 匹配块大小，奇数。越大越平滑，但细小障碍会被抹掉。
+    stereo_block_size: int = 5
 
     # 唯一性比率：匹配代价最优值必须比次优值明显好，才认为这个像素有效。
     # 越小越容易产生噪声点，越大越容易漏掉真障碍。实测 8 在低纹理场景下
@@ -248,16 +221,13 @@ class DepthCameraConfig:
     stereo_uniqueness_ratio: int = 8
 
     # Speckle filter：把"孤立的小块匹配噪声"抹成 0。
-    stereo_speckle_window_size: int = 200
+    stereo_speckle_window_size: int = 60
     stereo_speckle_range: int = 2
 
     # 左右一致性校验的容差（SGBM LR check 的阈值），单位 pixel。
     # 0 表示关闭。1-2 能有效剔除半遮挡区域的错误匹配。
     # 实测在低纹理场景下 1 太严（远处匹配全被拒），2 是恢复有效读数的关键。
     stereo_disp12_max_diff: int = 2
-
-    # 视差图上做一次中值滤波，核大小（奇数）。1 = 关闭。
-    stereo_median_blur: int = 5
 
     # 预处理：CLAHE 增强对比度。设 0.0 表示关闭。
     #
@@ -286,43 +256,13 @@ class DepthCameraConfig:
     # 两张图本身有内容，就把它设成 True 再试。
     stereo_swap_eyes: bool = False
 
-    # ------------------------------------------------------------------
-    # Fast-StereoNet (optional) 
-    # ------------------------------------------------------------------
-    # Provide an ONNX model path to use Fast-StereoNet for disparity estimation.
-    # Leave empty to fall back to SGBM / StereoBM.
-    #
-    # Example:
-    #   stereo_fast_stereonet_model = "/home/pi/models/fast_stereonet.onnx"
-    #
-    # The model should take either two inputs (left, right) or one input
-    # with concatenated grayscale images (shape [N,2,H,W]).
-    # Inputs are expected in float32, normalized to [0,1] (pixel/255).
-    #
-    # If the model cannot be loaded, the stereo backend automatically falls back
-    # to the classical SGBM/BM path so the car remains operational.
-    # HITNet (Google Research, middlebury_d400, 240x320, single 6-channel RGB
-    # input, NHWC disparity output) via PINTO0309's ONNX conversion. The file is
-    # not tracked in git; if it is missing the car falls back to SGBM.
-    stereo_fast_stereonet_model: str = "models/hitnet_middlebury_240x320.onnx"
-    # HITNet calibration in mm*px, tied to stereo_width. 0 uses the shared
-    # stereo_scale_mm_px instead. Fitted from measured 500/800/1200 mm samples.
-    stereo_fast_stereonet_scale_mm_px: float = 33153.26
-    # Optional HITNet output-disparity offset from a multi-distance calibration.
-    # Units are pixels at the model output resolution.
-    stereo_fast_stereonet_offset_px: float = -7.8175
     # 调试录制：非空时，采样线程每 stereo_record_every 帧把原始双目帧存成 JPG，
     # 并在 index.csv 里追加一行（时间、文件名、当时算出的前方距离、有效像素比、
     # 画面中位距离）。拷回电脑后可用同一份代码离线重放，不用再靠实车肉眼判断。
     # 最多存 stereo_record_max 张，防止写满 SD 卡。空串 = 关闭。
-    stereo_record_dir: str = "stereo_record_1200mm"
+    stereo_record_dir: str = ""
     stereo_record_every: int = 1
     stereo_record_max: int = 400
-    # Optional explicit input size. 0 means "use the model's declared input size".
-    # If the model has dynamic input size, the current frame size is used.
-    stereo_fast_stereonet_input_width: int = 0
-    stereo_fast_stereonet_input_height: int = 0
-
     # ------------------------------------------------------------------
     # Obstacle ranging
     # ------------------------------------------------------------------
@@ -346,9 +286,9 @@ class DepthCameraConfig:
     obstacle_scan_width_ratio: float = 0.50
 
     # 一次有效测量至少需要多少像素。
-    # 太少时（比如 SGBM 只匹配到 3 个像素）测出来的"最近距离"是噪声，
-    # 会误触发刹车。20 是在 640x480 + 640 宽扫描带上测到的典型下限。
-    obstacle_min_valid_pixels: int = 20
+    # 前方空旷时大部分像素超出量程，剩下的零星错误匹配会被当成近处障碍而误刹车。
+    # 100 约为 320x240 扫描带的 1%；0.3 米处 5 厘米宽的物体远多于此。
+    obstacle_min_valid_pixels: int = 100
 
     # 取分位数而不是 min()。
     #
@@ -365,7 +305,19 @@ class DepthCameraConfig:
     warning_mm: float = 800.0
 
     # The throttle ceiling inside the warning band.
-    warning_throttle: float = 0.15
+    # Keep it above ControlConfig.throttle_deadband (0.18) or the car stalls there.
+    warning_throttle: float = 0.19
+
+    # 急停后的自动脱困（仅自动驾驶时）：停车 -> 等待 -> 重新读数 ->
+    # 误报则继续前进，确认有障碍则倒车，直到前方距离大于 recovery_clear_mm。
+    # 倒车油门用 ControlConfig.reverse_throttle，入档脉冲用 RemoteConfig.reverse_engage_*。
+    recovery_enable: bool = True
+    recovery_wait_s: float = 1.0
+    recovery_clear_mm: float = 600.0
+    # 单次倒车限时（车尾传感器可能没装或失灵）；到时仍未脱困就停车重新读数。
+    recovery_reverse_max_s: float = 2.0
+    # 连续倒车这么多次仍被挡住就停在原地，直到前方读数恢复。
+    recovery_max_attempts: int = 3
 
     # ------------------------------------------------------------------
     # DECXIN / generic UVC single-stream backend ("decxin")
@@ -388,6 +340,40 @@ class DepthCameraConfig:
     # readout.
     ui_grid_width: int = 32
     ui_grid_height: int = 24
+
+
+@dataclass
+class SideGuideConfig:
+    """
+    双目左右远近比较，辅助巡线转向，实现见 side_guide.py。
+
+    只比较左右哪边更近，不需要毫米标定（scale 会被约掉）；但依赖
+    DepthCameraConfig 里的两个镜头偏移量，换相机或换采集分辨率后需要重新测。
+    """
+    # 总开关。不需要同时开 DepthCameraConfig.enable_depth。
+    enable: bool = False
+    target_fps: int = 10
+
+    # 与视觉误差的混合比例：0 = 只用视觉，1 = 只用双目。
+    weight: float = 0.5
+    # 低通时间常数（秒），避免低频采样的台阶激发 PID 的 D 项。
+    smoothing_s: float = 0.2
+    # 超过这个时间没有新结果就退回纯视觉。
+    max_age_s: float = 0.5
+    # 左右差异小于此值视为居中。
+    deadband: float = 0.08
+
+    # 参与比较的区域：纵向范围，以及左右各取多宽（占单眼画面的比例）。
+    # 应当落在赛道侧墙上，地面占太多会冲淡左右差异。
+    band_top_ratio: float = 0.35
+    band_bottom_ratio: float = 0.65
+    side_width_ratio: float = 0.35
+    # 每侧至少要有这个比例的像素匹配成功，否则不给结论。
+    min_valid_ratio: float = 0.05
+    # 每侧取接近度的第 P 百分位，越大越关注该侧最近的物体。
+    closeness_percentile: float = 75.0
+    # 两侧都比这更远时逐渐减弱修正（占单眼宽度的比例，0.035 约为 1.5 米）。
+    far_closeness_ratio: float = 0.035
 
 
 @dataclass
@@ -417,7 +403,7 @@ class VisionConfig:
     car_width_cm: float = 15.0
     track_width_cm: float = 60.0
 
-    # Debug image visualization flag
+    # Draw the overlay. main.py turns this on by itself for the stream and the window.
     show_debug_window: bool = False
 
 
@@ -452,25 +438,17 @@ class ControlConfig:
 
 @dataclass
 class SensorConfig:
-    # Enable external distance sensors (IR / Ultrasonic)
-    enable_sensors: bool = False
+    """Rear HC-SR04 pair; see sensors.py. Unconnected sensors are detected and ignored."""
+    # BCM numbers, header pins in brackets.
+    rear_left_trig_pin: int = 5     # (29)
+    rear_left_echo_pin: int = 6     # (31) through the 1k / 2k divider
+    rear_right_trig_pin: int = 16   # (36)
+    rear_right_echo_pin: int = 26   # (37) through the 1k / 2k divider
 
-    # Left & Right Ultrasonic sensor pin definitions (BCM numbering)
-    left_trig_pin: int = 23
-    left_echo_pin: int = 24
-    right_trig_pin: int = 27
-    right_echo_pin: int = 22
-
-    # Left & Right Infrared digital/analog sensor pins
-    left_ir_pin: int = 17
-    right_ir_pin: int = 18
-
-    # Obstacle / Wall detection thresholds (in centimeters)
-    emergency_stop_dist_cm: float = 15.0
-    side_warning_dist_cm: float = 25.0
-
-    # Interval (seconds) between ultrasonic sweeps in the background sampling thread.
-    ultrasonic_sample_interval: float = 0.05
+    # Reversing stops when something behind is closer than this, in every mode.
+    rear_stop_cm: float = 20.0
+    # Pause between pings, long enough for the previous echo to die out.
+    rear_ping_interval_s: float = 0.06
 
 
 @dataclass
@@ -488,6 +466,8 @@ class RemoteConfig:
     """
     Web remote control settings for debugging (live tuning + manual driving).
     """
+    # Both are switched on by `python3 main.py --debug`. Leave them False here, or a
+    # competition run would start with remote control enabled.
     allow_tuning: bool = False   # Live parameter tuning; the car stays autonomous.
     allow_manual: bool = False   # Manual drive tab; implies allow_tuning.
 
@@ -527,6 +507,7 @@ class OLEDConfig:
 class AppConfig:
     camera: CameraConfig = field(default_factory=CameraConfig)
     depth: DepthCameraConfig = field(default_factory=DepthCameraConfig)
+    side_guide: SideGuideConfig = field(default_factory=SideGuideConfig)
     vision: VisionConfig = field(default_factory=VisionConfig)
     control: ControlConfig = field(default_factory=ControlConfig)
     sensor: SensorConfig = field(default_factory=SensorConfig)
@@ -534,7 +515,10 @@ class AppConfig:
     remote: RemoteConfig = field(default_factory=RemoteConfig)
     oled: OLEDConfig = field(default_factory=OLEDConfig)
 
-    # Log level and loop target rate
+    # Local OpenCV window (needs a screen or X11 forwarding).
+    show_window: bool = False
+
+    # Main loop target rate
     target_loop_hz: int = 30
 
     # Robustness: abort the main loop (and stop the vehicle) after this many

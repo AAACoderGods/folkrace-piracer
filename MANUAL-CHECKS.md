@@ -19,7 +19,7 @@
 先临时降速，防止手滑冲出去：
 
 - [ ] 把 `config.py` 里 `RemoteConfig.max_manual_throttle` 改成 `0.15`、`max_manual_reverse` 改成 `-0.10`
-- [ ] 启动：`python3 main.py --stream --allow-manual`
+- [ ] 启动：`python3 main.py --debug`
 - [ ] 电脑/手机与树莓派连同一个 Wi-Fi，打开 `http://<树莓派IP>:8080`
 
 逐项确认：
@@ -55,7 +55,7 @@
 - [ ] `Reset PID State` 有反馈；`Copy as config.py` 能复制出一段可粘贴的文本
 - [ ] 用**手机**打开页面，摸一遍 ◀ ▶ ▲ ▼ 四个按钮，确认松手即停（触屏的
       `pointercancel` 路径完全没在真机验证过）
-- [ ] 若装了超声波：手动模式下拿挡板靠近 → 应触发紧急停车（**紧急制动在任何模式下都有效**）
+- [ ] 若装了车尾超声波：手动模式下按住 ▼ 倒车，拿挡板靠近车尾到 20 厘米内 → 轮子停；移开后松手再按 → 恢复倒车
 - [ ] `Ctrl-C` 退出 → 日志出现 safe stop，进程正常结束，轮子不再有输出
 - [ ] **测完把 `max_manual_throttle` / `max_manual_reverse` 改回 `0.40` / `-0.25`**
 
@@ -63,7 +63,7 @@
 
 网页访问者不应有任何办法开启控制。以下命令在**树莓派本机**执行（Linux 引号最干净）：
 
-- [ ] `python3 main.py --stream` 启动后打开网页 → **只有视频，没有任何标签页**
+- [ ] 把 `StreamConfig.enable_stream` 设为 `True`，用 `python3 main.py`（不加 `--debug`）启动后打开网页 → **只有视频，没有任何标签页**
 - [ ] 同一进程下：
       ```bash
       curl -i -X POST http://127.0.0.1:8080/api/manual -H 'Content-Type: application/json' -d '{"action":"arm"}'
@@ -74,22 +74,21 @@
       ```
       → 必须 **403**
 - [ ] 去掉 `-H 'Content-Type: ...'` 再发一次 → 必须 **415**
-- [ ] 改用 `--allow-tuning` 启动 → `/api/tune` 正常，但 `/api/manual` **仍然 403**
-- [ ] 改用 `--allow-manual` 启动 → `/api/manual` 才返回 200
+- [ ] 改用 `--debug` 启动 → `/api/tune` 和 `/api/manual` 才返回 200
 
 > PowerShell 里 `curl` 是 `Invoke-WebRequest` 的别名，要用 `curl.exe`，且 JSON 引号
 > 需要 `--%` 才能原样传递 —— 所以更推荐在树莓派上测。
 
 ## 4. 赛道调参
 
-- [ ] `python3 main.py --stream --allow-tuning`（车仍自主循线，参数热改）
+- [ ] `python3 main.py --debug`，在网页按 `START AUTONOMOUS`（车自主循线，参数热改）
 - [ ] 边跑边调 PID，找到满意值后按 `Copy as config.py`
 - [ ] 把数值写回 `config.py` —— 调参只存在于内存，**程序退出即丢失**
 
 ## 5. 比赛
 
-- [ ] 比赛命令是 `python3 main.py --throttle 0.32`，**不加任何新参数**
-- [ ] 确认这个命令下网页仍是纯视频、行为与加本功能之前完全一致
+- [ ] 比赛命令是 `python3 main.py`，**不加 `--debug`**；油门等已在 `config.py` 里设好
+- [ ] 确认这个命令下没有网页控制（开启推流时只有纯视频）
 
 ---
 

@@ -6,6 +6,7 @@ Integrates OpenCV vision, Picamera2 capture, PID motion control, and sensor avoi
 
 import argparse
 import logging
+import math
 import signal
 import sys
 import time
@@ -13,9 +14,10 @@ import time
 from config import AppConfig
 from camera import Camera
 from depth_camera import DepthCamera
+from side_guide import SideGuide
 from vision import RoadPerception
 from controller import VehicleController
-from sensors import SensorManager
+from sensors import RearSensors
 from streamer import WebStreamer
 from webcontrol import RemoteState, SOURCE_AUTO, SOURCE_MANUAL, SOURCE_PAUSED
 from oled import OLEDDisplay
@@ -24,6 +26,8 @@ try:
     import cv2
 except ImportError:
     cv2 = None
+
+DETECTION_MODES = ("edge_contours", "lane_line", "color_mask")
 
 # Global running state flag
 running = True
@@ -85,59 +89,152 @@ class DepthGuard:
     """
     Forward-obstacle guard built on the depth camera.
 
-    Complements sensors.py rather than duplicating it: the ultrasonic and IR
-    sensors watch the sides, this watches what is directly ahead. It is written
-    as a class only so the "last logged at" timestamp has somewhere to live --
-    a car stopped in front of a wall would otherwise log a warning on every
-    single frame of the 30 Hz loop.
+    Watches what is directly ahead; sensors.py watches behind.
+
+    An emergency stop while driving autonomously is followed by a recovery:
+
+        CLEAR --too close--> HOLD --still blocked--> REVERSE --far enough--> CLEAR
+                              |  ^                      |
+                 false alarm  |  +---- time limit ------+
+                              +--> CLEAR
+
+    It never moves the car in any other driving mode. There the guard only blocks
+    forward throttle, so an operator can still back away from the obstacle.
     """
 
-    def __init__(self, camera: DepthCamera, config):
+    CLEAR, HOLD, REVERSE = "clear", "hold", "reverse"
+
+    _RECHECK_SAMPLES = 3    # New depth frames needed to judge after the wait.
+    _STALE_S = 1.0          # Reversing without a new depth frame for this long stops.
+
+    def __init__(self, camera: DepthCamera, config, control, remote):
         self.camera = camera
         self.config = config
-        self._last_log_ts = 0.0
+        self.control = control
+        self.remote = remote
+        self.state = self.CLEAR
+        self._since = 0.0
+        self._samples = []
+        self._attempts = 0
+        self._clear_streak = 0
+        self._last_frame = None
+        self._last_fresh = 0.0
+        self._last_log_ts = float("-inf")
         # Latest reading and coarse map, kept for the web console. Both are
         # refreshed on every call so the page shows this frame's numbers rather
         # than a stale one; None means "no usable depth right now".
         self.last_distance_mm = None
         self.grid = None
 
-    def apply(self, steering: float, throttle: float):
+    def interrupt(self):
+        """The reverse was blocked from behind: wait and try again, at no cost."""
+        if self.state == self.REVERSE:
+            self._attempts -= 1
+            self._hold(time.monotonic())
+
+    def apply(self, steering: float, throttle: float, autonomous: bool = True, now=None):
         """
         Return (steering, throttle, is_emergency) after the depth guard has run.
 
-        Only the emergency band changes steering, and it changes it to zero --
-        steering *around* an obstacle the depth camera can see is not something
-        this layer is allowed to attempt, because it cannot see the walls the
-        car would be steered into. The warning band only caps throttle.
+        Steering is never used to dodge: this layer cannot see the walls the car
+        would be steered into. Recovery reverses straight back.
         """
+        now = time.monotonic() if now is None else now
+        depth_frame = None
         try:
             _, depth_frame = self.camera.capture_frame()
         except Exception as e:
             logging.debug(f"Depth capture failed: {e}")
-            return steering, throttle, False
 
+        # The sampler hands out the same array until it has a new one, and judging
+        # one frame three times is not a re-check.
+        fresh = depth_frame is not None and depth_frame is not self._last_frame
+        if fresh:
+            self._last_frame = depth_frame
+            self._last_fresh = now
         self.grid = self.camera.depth_grid(depth_frame)
-        distance_mm = self.camera.measure_obstacle_mm(depth_frame)
-        self.last_distance_mm = distance_mm
-        if distance_mm is None:
-            return steering, throttle, False
+        distance = self.last_distance_mm = self.camera.measure_obstacle_mm(depth_frame)
+        too_close = distance is not None and distance < self.config.emergency_stop_mm
 
-        if distance_mm < self.config.emergency_stop_mm:
-            # Edge-triggered on a 1 s interval. vehicle.stop() logs its own
-            # transition, but "why did it stop" is a different question when the
-            # depth camera is what asked, so a separate line is worth the noise.
-            now = time.monotonic()
-            if now - self._last_log_ts > 1.0:
-                logging.warning("Depth guard: emergency stop, obstacle at %.0f mm.",
-                                distance_mm)
-                self._last_log_ts = now
+        if not autonomous or not self.config.recovery_enable:
+            self.state = self.CLEAR
+            if too_close and (autonomous or throttle >= 0.0):
+                self._log_stop(distance, now)
+                return 0.0, 0.0, True
+            return self._limit(steering, throttle, distance)
+
+        if self.state == self.CLEAR:
+            if not too_close:
+                return self._limit(steering, throttle, distance)
+            self._log_stop(distance, now)
+            self._attempts = 0
+            self._hold(now)
             return 0.0, 0.0, True
 
-        if distance_mm < self.config.warning_mm:
-            return steering, min(throttle, self.config.warning_throttle), False
+        if self.state == self.HOLD:
+            if now - self._since < self.config.recovery_wait_s:
+                return 0.0, 0.0, True
+            if fresh:
+                self._samples.append(distance)
+            if len(self._samples) < self._RECHECK_SAMPLES:
+                return 0.0, 0.0, True
+            if not self._still_blocked():
+                logging.info("Depth guard: path is clear, driving on.")
+                self.state = self.CLEAR
+                return self._limit(steering, throttle, distance)
+            if self._attempts >= self.config.recovery_max_attempts:
+                self._samples = []      # Stay put, keep looking.
+                return 0.0, 0.0, True
+            self._attempts += 1
+            self._clear_streak = 0
+            self._since = now
+            self.state = self.REVERSE
+            logging.warning("Depth guard: obstacle confirmed, reversing (attempt %d/%d).",
+                            self._attempts, self.config.recovery_max_attempts)
 
+        # REVERSE
+        if fresh:
+            far_enough = distance is not None and distance > self.config.recovery_clear_mm
+            self._clear_streak = self._clear_streak + 1 if far_enough else 0
+        if self._clear_streak >= 2:
+            logging.info("Depth guard: backed off to %.0f mm, driving on.", distance)
+            self.state = self.CLEAR
+            return 0.0, 0.0, True       # One neutral frame before going forward.
+        if (now - self._since >= self.config.recovery_reverse_max_s
+                or now - self._last_fresh > self._STALE_S):
+            self._hold(now)
+            return 0.0, 0.0, True
+
+        # The ESC only latches into reverse on a strong step from neutral, which the
+        # HOLD phase has just provided. Clamped so config can never mean forward.
+        engaging = now - self._since < self.remote.reverse_engage_s
+        reverse = self.remote.reverse_engage_pulse if engaging else self.control.reverse_throttle
+        reverse = max(-1.0, min(0.0, reverse))
+        return 0.0, -reverse if self.control.invert_throttle else reverse, False
+
+    def _hold(self, now: float):
+        self.state = self.HOLD
+        self._since = now
+        self._samples = []
+
+    def _still_blocked(self) -> bool:
+        readings = sorted(d for d in self._samples if d is not None)
+        if len(readings) * 2 > len(self._samples):
+            return readings[len(readings) // 2] < self.config.emergency_stop_mm
+        # No reading. Something nearer than min_depth_mm looks exactly like that, so
+        # back off once; if there is still nothing to see after that, drive on.
+        return self._attempts == 0
+
+    def _limit(self, steering: float, throttle: float, distance):
+        if distance is not None and distance < self.config.warning_mm:
+            throttle = min(throttle, self.config.warning_throttle)
         return steering, throttle, False
+
+    def _log_stop(self, distance: float, now: float):
+        # At most once a second: a car held at a wall would log on every frame.
+        if now - self._last_log_ts > 1.0:
+            self._last_log_ts = now
+            logging.warning("Depth guard: emergency stop, obstacle at %.0f mm.", distance)
 
 
 def resolve_split_mode(config: AppConfig) -> str:
@@ -153,43 +250,25 @@ def resolve_split_mode(config: AppConfig) -> str:
     mode = (config.camera.split_stereo_frame or "auto").lower()
     if mode == "never":
         return mode
-    if config.depth.enable_depth and (config.depth.backend or "").lower() == "stereo":
+    stereo_depth = (config.depth.enable_depth
+                    and (config.depth.backend or "").lower() == "stereo")
+    if stereo_depth or config.side_guide.enable:
         if mode != "always":
-            logging.info("Camera: forcing split_stereo_frame='always' because the "
-                         "depth backend is 'stereo' -- the same dual-lens device "
-                         "feeds the track camera.")
+            logging.info("Camera: forcing split_stereo_frame='always' because "
+                         "stereo depth or side guidance is on -- the same dual-lens "
+                         "device feeds the track camera.")
         return "always"
     return mode
 
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Folkrace Autonomous Driving on PiRacer Pro")
-    parser.add_argument("--display", action="store_true", help="Show live OpenCV visual debug window (GUI)")
-    parser.add_argument("--stream", action="store_true", help="Enable Web MJPEG live camera stream to browser on PC")
-    parser.add_argument("--port", type=int, default=8080, help="Web stream HTTP port (default: 8080)")
-    parser.add_argument("--throttle", type=float, default=None, help="Override base throttle (e.g. 0.3)")
-    parser.add_argument("--mode", type=str, choices=["edge_contours", "lane_line", "color_mask"],
-                        default=None, help="Road perception detection mode")
-    parser.add_argument("--enable-sensors", action="store_true", help="Enable ultrasonic/IR side sensors")
-    parser.add_argument("--fps", type=int, default=30, help="Target loop frequency in Hz")
-    # Debug tooling. Neither flag belongs in a competition command line: with them
-    # absent the web page is a plain video feed and the car behaves exactly as before.
-    parser.add_argument("--allow-tuning", action="store_true",
-                        help="Show the live parameter tuning tab on the web page (debug only)")
-    parser.add_argument("--allow-manual", action="store_true",
-                        help="Show the manual drive tab on the web page (test only; implies --allow-tuning)")
-    # Optional hardware. With this absent the depth camera is never constructed,
-    # so a machine without a working depth device behaves identically to today.
-    parser.add_argument("--allow-depth-camera", action="store_true",
-                        help="Enable the depth camera (DECXIN / UVC) for forward-obstacle ranging")
-    # Fast-StereoNet overrides. These apply only when --allow-depth-camera is used
-    # and the depth backend is "stereo"; if omitted, config.py values are used.
-    parser.add_argument("--fast-stereonet-model", type=str, default=None,
-                        help="Path to Fast-StereoNet ONNX model. Overrides config.depth.stereo_fast_stereonet_model.")
-    parser.add_argument("--fast-stereonet-input-width", type=int, default=None,
-                        help="Optional Fast-StereoNet input width. Overrides config.depth.stereo_fast_stereonet_input_width.")
-    parser.add_argument("--fast-stereonet-input-height", type=int, default=None,
-                        help="Optional Fast-StereoNet input height. Overrides config.depth.stereo_fast_stereonet_input_height.")
+    # The only flag on purpose: everything else lives in config.py. Remote control is
+    # the exception because it has to be a deliberate choice for this one run, not a
+    # setting left on by accident in a competition.
+    parser.add_argument("--debug", action="store_true",
+                        help="Testing only: serve the web page with live tuning and manual "
+                             "drive; the car starts PAUSED. Everything else is set in config.py")
     return parser.parse_args()
 
 
@@ -211,49 +290,26 @@ def main():
 
     # Load configuration
     config = AppConfig()
-    if args.display:
-        config.vision.show_debug_window = True
-    if args.stream:
-        config.stream.enable_stream = True
-        config.vision.show_debug_window = True  # Generate vision overlay for web stream
-    if args.port:
-        config.stream.port = args.port
-    if args.throttle is not None:
-        config.control.base_throttle = args.throttle
-    if args.mode is not None:
-        config.vision.detection_mode = args.mode
-    if args.enable_sensors:
-        config.sensor.enable_sensors = True
-    if args.fps is not None:
-        config.target_loop_hz = args.fps
-    if args.allow_manual:
-        config.remote.allow_manual = True
-        config.remote.allow_tuning = True   # driving by hand and tuning go together
-    elif args.allow_tuning:
+    if args.debug:
         config.remote.allow_tuning = True
-    if args.allow_depth_camera:
-        config.depth.enable_depth = True
-
-    # Fast-StereoNet overrides
-    if args.fast_stereonet_model is not None:
-        config.depth.stereo_fast_stereonet_model = args.fast_stereonet_model
-    if args.fast_stereonet_input_width is not None:
-        config.depth.stereo_fast_stereonet_input_width = args.fast_stereonet_input_width
-    if args.fast_stereonet_input_height is not None:
-        config.depth.stereo_fast_stereonet_input_height = args.fast_stereonet_input_height
+        config.remote.allow_manual = True
+        config.stream.enable_stream = True      # The controls live on the web page.
+    if config.show_window or config.stream.enable_stream:
+        config.vision.show_debug_window = True  # Draw the vision overlay they display.
+    if config.vision.detection_mode not in DETECTION_MODES:
+        # vision.py would silently fall back to edge_contours.
+        sys.exit(f"config.py: VisionConfig.detection_mode is "
+                 f"'{config.vision.detection_mode}', must be one of {', '.join(DETECTION_MODES)}")
 
     logging.info("=" * 50)
     logging.info(" Starting Folkrace PiRacer Pro Autonomous System")
     logging.info(f" Mode: {config.vision.detection_mode}")
     logging.info(f" Base Throttle: {config.control.base_throttle}")
-    logging.info(f" Local GUI Display: {args.display}")
+    logging.info(f" Local GUI Display: {config.show_window}")
     logging.info(f" Web Browser Stream: {config.stream.enable_stream} (Port: {config.stream.port})")
-    logging.info(f" Sensors Enabled: {config.sensor.enable_sensors}")
     logging.info(f" Depth Camera: {config.depth.enable_depth} "
                  f"(backend: {config.depth.backend}, device: {config.depth.uvc_device})")
-    if config.depth.enable_depth and config.depth.backend == "stereo":
-        model_info = config.depth.stereo_fast_stereonet_model or "(disabled, using SGBM/BM)"
-        logging.info(f" Fast-StereoNet model: {model_info}")
+    logging.info(f" Stereo Side Guidance: {config.side_guide.enable}")
     logging.info(f" Web Live Tuning: {config.remote.allow_tuning} | Web Manual Control: {config.remote.allow_manual}")
     logging.info(f" OLED Display: {config.oled.enable_oled}")
     logging.info("=" * 50)
@@ -262,7 +318,7 @@ def main():
         logging.warning("=" * 50)
         logging.warning(" MANUAL CONTROL ENABLED - TESTING ONLY")
         logging.warning(" The car starts PAUSED and waits for someone to hold ARM.")
-        logging.warning(" A competition run must use neither --allow-manual nor --allow-tuning.")
+        logging.warning(" A competition run must not use --debug.")
         logging.warning("=" * 50)
 
     # Initialize subsystems
@@ -291,7 +347,7 @@ def main():
         v4l2_exposure_absolute=config.camera.v4l2_exposure_absolute,
         v4l2_gain=config.camera.v4l2_gain,
     )
-    # Constructed only when the flag was passed. Without it the depth camera is
+    # Constructed only when enabled in config.py. Otherwise the depth camera is
     # simply absent, which is the same shape as "constructed but fell back to mock
     # with no obstacle ever in range".
     #
@@ -299,10 +355,12 @@ def main():
     # 再打开一次同一块 UVC 设备。webui 显示的是 camera.py 切出来的单眼图，
     # 距离计算用的是完整双目帧——同一时刻的同一帧，两边不冲突。
     depth_camera = DepthCamera(config.depth, frame_source=camera) if config.depth.enable_depth else None
-    depth_guard = DepthGuard(depth_camera, config.depth) if depth_camera is not None else None
+    depth_guard = DepthGuard(depth_camera, config.depth, config.control,
+                             config.remote) if depth_camera is not None else None
+    side_guide = SideGuide(config.side_guide, config.depth, camera) if config.side_guide.enable else None
     perception = RoadPerception(config.vision)
     vehicle = VehicleController(config.control)
-    sensors = SensorManager(config.sensor)
+    rear_sensors = RearSensors(config.sensor)
     # Always constructed: without a streamer it is inert (resolve() returns None on
     # every frame), so the main loop never needs an "if remote is not None" branch.
     remote = RemoteState(config, config.remote)
@@ -319,8 +377,10 @@ def main():
         camera.start()
         if depth_camera is not None:
             depth_camera.start()
+        if side_guide is not None:
+            side_guide.start()
         vehicle.start()
-        sensors.start()
+        rear_sensors.start()
         if streamer is not None:
             streamer.start()
         oled.start()
@@ -344,31 +404,42 @@ def main():
                 # 2. Vision perception: process road condition & calculate steering offset
                 error, detected, debug_frame = perception.process_frame(frame)
 
+                # 2b. Blend in which side is closer, in the same units as the vision
+                #     error, so trim, invert and the PID treat both alike.
+                vision_detected = detected
+                if side_guide is not None:
+                    error, detected = side_guide.blend(error, detected)
+
                 # 3. Motion control calculation (PID + dynamic speed scaling).
                 #    Computed on every frame even when a remote mode is in charge:
                 #    a stale dt would fire a derivative spike on the switch back,
                 #    and the tuning page wants the numbers. Nothing is actuated
                 #    from it while a remote mode owns the car.
                 auto_steering, auto_throttle = vehicle.compute_control(error, detected)
+                if detected and not vision_detected:
+                    # Steering on the side comparison alone: hold searching speed.
+                    limit = max(config.control.min_throttle, config.control.throttle_deadband)
+                    auto_throttle = max(-limit, min(limit, auto_throttle))
 
                 # 4. Remote override (operator command, deadman hold, or paused)
                 steering, throttle, drive_source = resolve_drive(
                     remote, vehicle, auto_steering, auto_throttle
                 )
 
-                # 5. Sensor override (side proximity & obstacle avoidance). The
-                #    side-wall steering bias applies only while the car steers
-                #    itself -- under manual control the operator is the steering
-                #    authority. The emergency brake keeps the last word either way.
-                steering, throttle, is_emergency = sensors.get_obstacle_override(
-                    steering, throttle, apply_steering_bias=(drive_source == SOURCE_AUTO)
-                )
+                # 5. Depth guard (front): speed limit, emergency stop, recovery.
+                is_emergency = False
+                if depth_guard is not None:
+                    steering, throttle, is_emergency = depth_guard.apply(
+                        steering, throttle, autonomous=(drive_source == SOURCE_AUTO))
 
-                # 5b. Depth guard (front proximity). Skipped once an emergency is
-                #     already latched: the depth camera takes time to fetch a frame
-                #     and there is nothing left to add to a full stop.
-                if depth_guard is not None and not is_emergency:
-                    steering, throttle, is_emergency = depth_guard.apply(steering, throttle)
+                # 5b. Rear sensors have the last word on reversing, in every mode,
+                #     including the reverse the depth guard just asked for.
+                reversing = throttle != 0.0 and (
+                    (throttle < 0.0) != config.control.invert_throttle)
+                if reversing and rear_sensors.blocked():
+                    throttle = 0.0
+                    if depth_guard is not None:
+                        depth_guard.interrupt()
 
                 # 6. Apply actuator commands
                 if is_emergency:
@@ -393,6 +464,14 @@ def main():
                     "detected": bool(detected),
                     "source": drive_source,
                 }
+                side_balance = side_guide.balance if side_guide is not None else None
+                if side_guide is not None:
+                    telemetry["side_balance"] = (round(side_balance, 3)
+                                                 if side_balance is not None else None)
+                rear_cm = rear_sensors.distance_cm()
+                # inf (clear) is not valid JSON.
+                telemetry["rear_cm"] = (round(rear_cm, 1) if rear_cm is not None
+                                        and math.isfinite(rear_cm) else None)
                 if depth_guard is not None:
                     nearest = depth_guard.last_distance_mm
                     telemetry["depth_mm"] = round(nearest, 1) if nearest is not None else None
@@ -403,16 +482,26 @@ def main():
                 visual_output_frame = debug_frame if debug_frame is not None else frame
                 if visual_output_frame is not None and cv2 is not None:
                     overlay_text = f"FPS: {current_fps:.1f} | Steer: {steering:+.2f} | Thr: {throttle:.2f}"
+                    if side_guide is not None:
+                        # Positive: left side closer, steering right.
+                        overlay_text += (" | Side: n/a" if side_balance is None
+                                         else f" | Side: {side_balance:+.2f}")
+                    if rear_cm is not None:
+                        overlay_text += (f" | Rear: {rear_cm:.0f}cm" if math.isfinite(rear_cm)
+                                         else " | Rear: clear")
                     cv2.putText(visual_output_frame, overlay_text, (20, visual_output_frame.shape[0] - 20),
                                 cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 0), 2)
                     draw_mode_banner(visual_output_frame, drive_source)
+                    if depth_guard is not None and depth_guard.state != DepthGuard.CLEAR:
+                        cv2.putText(visual_output_frame, f"OBSTACLE: {depth_guard.state.upper()}",
+                                    (20, 80), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 0, 255), 2)
 
                 # Push to Web Streamer (browser view on PC/phone)
                 if streamer is not None and visual_output_frame is not None:
                     streamer.update_frame(visual_output_frame)
 
                 # Local OpenCV GUI window display (if enabled)
-                if args.display and visual_output_frame is not None and cv2 is not None:
+                if config.show_window and visual_output_frame is not None and cv2 is not None:
                     cv2.imshow("PiRacer Folkrace Vision", visual_output_frame)
                     key = cv2.waitKey(1) & 0xFF
                     if key == ord('q') or key == 27:  # 'q' or ESC
@@ -451,10 +540,12 @@ def main():
     finally:
         logging.info("Cleaning up and stopping vehicle...")
         vehicle.stop()
+        if side_guide is not None:
+            side_guide.stop()
         camera.stop()
         if depth_camera is not None:
             depth_camera.stop()
-        sensors.cleanup()
+        rear_sensors.cleanup()
         if streamer is not None:
             streamer.stop()
         oled.stop()

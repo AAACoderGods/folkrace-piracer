@@ -5,7 +5,7 @@ This module is deliberately free of HTTP, hardware and OpenCV dependencies so th
 state machine and the parameter validation can be exercised on a development
 machine without a Raspberry Pi, a camera, or the car.
 
-Threading model (mirrors SensorManager._distance_lock in sensors.py): HTTP handler
+Threading model (the same idea as sensors.py): HTTP handler
 threads never touch the vehicle or the hardware. They only update cached values
 under a lock, and the main control loop reads a single snapshot per frame.
 """
@@ -113,9 +113,8 @@ class Param:
 #   control.invert_throttle   - flipping it while driving means full reverse.
 #   control.esc_arm_time      - only meaningful during startup.
 #   control.min/max_steering  - bounds of the steering authority itself.
-#   SensorConfig.*            - the emergency distance thresholds are the safety
-#                               layer; being able to lower them remotely is being
-#                               able to switch that layer off.
+#   SensorConfig.*            - the rear stop distance is a safety layer; being able to
+#                               lower it remotely is being able to switch it off.
 TUNABLES: Tuple[Param, ...] = (
     Param("control.kp", "Kp", "Steering PID", "float", 0.0, 2.0, 0.01,
           note="Higher reacts sooner to lane error; too high oscillates.",
@@ -253,7 +252,7 @@ class RemoteState:
         self.remote = remote
 
         self._lock = threading.Lock()
-        # Manual driving is only ever entered from PAUSED, so an --allow-manual run
+        # Manual driving is only ever entered from PAUSED, so a --debug run
         # starts stopped and waits for the operator instead of driving off.
         self._mode = MODE_PAUSED if remote.allow_manual else MODE_AUTO
         self._steering = 0.0

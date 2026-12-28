@@ -3,7 +3,7 @@
 双目深度相机诊断工具。
 
 当"测距不准"或"经常读不出"时，跑一下这个脚本。它会完整走一遍运行时的管线
-（CLAHE -> SGBM -> filterSpeckles -> medianBlur -> 深度换算），并把每一步的
+（对齐 -> CLAHE -> SGBM -> 深度换算，见 stereo_match.py），并把每一步的
 中间结果保存成 PNG，同时打印统计。
 
 生成的图（默认保存在 ./stereo_debug/ 目录下）：
@@ -14,7 +14,7 @@
     overlay.png   左右图并排，并画 5 条水平参考线
 
 如果 disparity.png 一片黑 → SGBM 匹配失败，问题在图像或参数
-如果 overlay.png 里相同特征不在同一水平线上 → 没有立体校正，问题在硬件
+overlay.png 里左右眼有固定的上下错位是正常的，由 stereo_vertical_offset_ratio 校正
 如果 disparity.png 有内容但 depth.png 颜色不对 → 标定值不准
 如果 left/right 有内容但 overlay 里左右眼"看起来一模一样" → 相机是单目的
 
@@ -45,9 +45,11 @@ except ImportError:
 # 从 config.py 读取参数，保证诊断与运行时完全一致。
 try:
     from config import DepthCameraConfig
+    from stereo_match import MATCH_W, aligned_disparity, max_disparity, split_eyes
     _CFG = DepthCameraConfig()
-except Exception:
-    _CFG = None
+except ImportError as e:
+    print("需要与 config.py、stereo_match.py 放在同一目录：%s" % e)
+    sys.exit(1)
 
 
 def _cfg(name, default):
@@ -75,93 +77,15 @@ def parse_args():
     return p.parse_args()
 
 
-def _sgbm_mode_flag(name):
-    key = (name or "3way").strip().lower()
-    table = {
-        "sgbm": getattr(cv2, "STEREO_SGBM_MODE_SGBM", 0),
-        "hh":   getattr(cv2, "STEREO_SGBM_MODE_HH", 1),
-        "3way": getattr(cv2, "STEREO_SGBM_MODE_SGBM_3WAY", 2),
-        "hh4":  getattr(cv2, "STEREO_SGBM_MODE_HH4", 3),
-    }
-    return table.get(key, table["3way"])
-
-
-def _build_matcher():
-    nd = int(_cfg("stereo_num_disparities", 192))
-    if nd < 16 or nd % 16 != 0:
-        nd = 192
-    bs = int(_cfg("stereo_block_size", 15))
-    if bs < 5 or bs % 2 == 0:
-        bs = 15
-    p1 = 8 * bs * bs
-    p2 = 32 * bs * bs
-    return cv2.StereoSGBM_create(
-        minDisparity=int(_cfg("stereo_min_disparity", 0)),
-        numDisparities=nd,
-        blockSize=bs,
-        P1=p1,
-        P2=p2,
-        disp12MaxDiff=max(0, int(_cfg("stereo_disp12_max_diff", 2))),
-        uniquenessRatio=max(0, int(_cfg("stereo_uniqueness_ratio", 8))),
-        speckleWindowSize=max(0, int(_cfg("stereo_speckle_window_size", 200))),
-        speckleRange=max(0, int(_cfg("stereo_speckle_range", 2))),
-        preFilterCap=int(_cfg("stereo_pre_filter_cap", 31)),
-        mode=_sgbm_mode_flag(_cfg("stereo_sgbm_mode", "3way")),
-    )
-
-
-def _compute(frame, swap_eyes, clahe_clip, scale):
-    h, w = frame.shape[:2]
-    if w % 2 != 0:
-        w -= 1
-        frame = frame[:, :w]
-    half = w // 2
-    if swap_eyes:
-        left = frame[:, half:]
-        right = frame[:, :half]
-    else:
-        left = frame[:, :half]
-        right = frame[:, half:]
-
-    gray_left = cv2.cvtColor(left, cv2.COLOR_BGR2GRAY)
-    gray_right = cv2.cvtColor(right, cv2.COLOR_BGR2GRAY)
-
-    proc_left = gray_left.copy()
-    proc_right = gray_right.copy()
-    if clahe_clip > 0.0:
-        clahe = cv2.createCLAHE(clipLimit=clahe_clip, tileGridSize=(8, 8))
-        proc_left = clahe.apply(proc_left)
-        proc_right = clahe.apply(proc_right)
-
-    matcher = _build_matcher()
-    raw16 = matcher.compute(proc_left, proc_right)
-    if raw16 is None:
-        return left, right, None, None, None
-    if raw16.dtype != np.int16:
-        raw16 = raw16.astype(np.int16)
-    raw16[raw16 < 0] = 0
-    try:
-        cv2.filterSpeckles(raw16, 0,
-                           max(0, int(_cfg("stereo_speckle_window_size", 200))),
-                           max(0, int(_cfg("stereo_speckle_range", 2))))
-    except Exception:
-        pass
-    disparity = raw16.astype(np.float32) / 16.0
-
-    median_k = int(_cfg("stereo_median_blur", 5))
-    if median_k >= 3 and median_k % 2 == 1:
-        try:
-            disparity = cv2.medianBlur(disparity, median_k)
-        except Exception:
-            pass
-    disparity = np.where(disparity > 0.0, disparity, 0.0)
-
+def _compute(frame, scale):
+    """与实车相同的匹配与换算，返回 left, right, disparity, depth。"""
+    left, right = split_eyes(frame, _CFG.stereo_swap_eyes)
+    disparity = np.nan_to_num(aligned_disparity(frame, _CFG), nan=0.0)
     depth = np.zeros_like(disparity)
     valid = disparity > 0.0
-    if np.any(valid):
-        depth[valid] = np.clip(scale / disparity[valid], 0.0, 65535.0)
-
-    return left, right, proc_left, proc_right, (disparity, depth)
+    depth[valid] = np.minimum(
+        scale * MATCH_W / _CFG.stereo_width / disparity[valid], 65535.0)
+    return left, right, disparity, depth
 
 
 def _colorize_depth(depth, min_mm, max_mm):
@@ -202,7 +126,7 @@ def _print_stats(disp, depth, scale):
              float(np.percentile(valid_disp, 10)),
              float(np.percentile(valid_disp, 90))))
     print("  视差近端上界: %.1f px（SGBM 搜索范围上限）"
-          % float(_cfg("stereo_num_disparities", 192) - 1))
+          % max_disparity(_CFG))
 
     if depth is not None:
         valid_depth = depth[depth > 0.0]
@@ -232,7 +156,7 @@ def _print_obstacle_reading(depth):
     vmin = float(_cfg("min_depth_mm", 150.0))
     vmax = float(_cfg("max_depth_mm", 5000.0))
     valid = band[(band >= vmin) & (band <= vmax)]
-    min_px = int(_cfg("obstacle_min_valid_pixels", 20))
+    min_px = int(_cfg("obstacle_min_valid_pixels", 100))
     pct = float(_cfg("obstacle_percentile", 10.0))
     if valid.size < min_px:
         print("  障碍测量    : None（带内有效像素 %d < %d）" % (valid.size, min_px))
@@ -245,9 +169,9 @@ def _print_obstacle_reading(depth):
 def main():
     args = parse_args()
 
-    clahe_clip = args.clahe_clip
-    if clahe_clip is None:
-        clahe_clip = float(_cfg("stereo_clahe_clip_limit", 2.0))
+    _CFG.stereo_swap_eyes = args.swap_eyes
+    if args.clahe_clip is not None:
+        _CFG.stereo_clahe_clip_limit = args.clahe_clip
 
     scale = float(_cfg("stereo_scale_mm_px", 0.0))
     if scale <= 0.0:
@@ -259,14 +183,14 @@ def main():
     print("双目相机诊断")
     print("  scale          : %.1f mm*px（0 表示未标定）" % scale)
     print("  numDisparities : %d，blockSize %d，uniqueness %d"
-          % (int(_cfg("stereo_num_disparities", 192)),
-             int(_cfg("stereo_block_size", 15)),
+          % (int(_cfg("stereo_num_disparities", 128)),
+             int(_cfg("stereo_block_size", 5)),
              int(_cfg("stereo_uniqueness_ratio", 8))))
     print("  disp12MaxDiff  : %d，preFilterCap %d，SGBM mode %s"
           % (int(_cfg("stereo_disp12_max_diff", 2)),
              int(_cfg("stereo_pre_filter_cap", 31)),
              _cfg("stereo_sgbm_mode", "3way")))
-    print("  CLAHE clip     : %.1f（0 = 关闭）" % clahe_clip)
+    print("  CLAHE clip     : %.1f（0 = 关闭）" % _CFG.stereo_clahe_clip_limit)
     print("  swap_eyes      : %s（命令行 --swap-eyes 覆盖配置）"
           % args.swap_eyes)
     print("=" * 64)
@@ -329,9 +253,8 @@ def main():
             ok, frame = cap.read()
             if not ok or frame is None:
                 continue
-            result = _compute(frame, args.swap_eyes, clahe_clip, scale)
-            disp = result[4][0] if result[4] is not None else None
-            ratio = 0.0 if disp is None else float(np.count_nonzero(disp > 0.0)) / float(disp.size)
+            result = _compute(frame, scale)
+            ratio = float(np.count_nonzero(result[2] > 0.0)) / float(result[2].size)
             if ratio > best_ratio:
                 best = result
                 best_ratio = ratio
@@ -343,11 +266,7 @@ def main():
         print("没有任何一帧能出片，检查一下相机和线缆。")
         sys.exit(2)
 
-    left, right, proc_left, proc_right, payload = best
-    if payload is None:
-        disparity, depth = None, None
-    else:
-        disparity, depth = payload
+    left, right, disparity, depth = best
 
     print()
     print("统计：")
@@ -359,7 +278,8 @@ def main():
         nz = disparity[disparity > 0.0]
         if nz.size:
             med = float(np.median(nz))
-            expected = scale / max(1.0, float(args.distance)) if scale > 0 else 0.0
+            expected = (scale * MATCH_W / _CFG.stereo_width
+                        / max(1.0, float(args.distance)))
             print()
             print("对于已知距离 %d mm：" % int(args.distance))
             if scale > 0:
@@ -386,7 +306,7 @@ def main():
     cv2.imwrite(os.path.join(out_dir, "right.png"), right)
 
     if disparity is not None:
-        max_disp = float(_cfg("stereo_num_disparities", 192))
+        max_disp = max_disparity(_CFG)
         colored_disp = _colorize_disparity(disparity, max_disp)
         if colored_disp is not None:
             cv2.imwrite(os.path.join(out_dir, "disparity.png"), colored_disp)
@@ -420,8 +340,8 @@ def main():
     print()
     print("判读建议：")
     print("  - disparity.png 一片黑 → 匹配失败。先试 --swap-eyes；无效则检查光照/纹理。")
-    print("  - overlay.png 中同一物体在左右两图不在同一条红线上 → 硬件未做极线校正，")
-    print("    SGBM 只能匹配到极少数点，需要换成支持校正的相机或自己做校正。")
+    print("  - overlay.png 中左右眼有固定的上下错位是正常的，由")
+    print("    stereo_vertical_offset_ratio 校正；错位变了就需要重新测这个值。")
     print("  - disparity.png 有内容但 depth.png 颜色明显不对 → scale 不准，重跑")
     print("    test_stereo_calib.py。")
 

@@ -12,7 +12,7 @@
 - **`camera.py`**：相机抽象封装（优先使用树莓派官方 `Picamera2` 采集，支持本地 OpenCV 相机以及无硬件时的合成帧调试回退）。
 - **`vision.py`**：计算机视觉赛道感知模块（多层水平切片加权质心扫描、自适应/HSV 赛道提取、前视距离计算）。
 - **`controller.py`**：PID 转向控制器和 PiRacerPro 底盘控制封装（支持弯道自适应减速、失焦减速循线以及紧急断电保护）。
-- **`sensors.py`**：左右两侧超声波（HC-SR04）和红外避障传感器管理模块（贴墙推力修正和紧急制动）。
+- **`sensors.py`**：车尾两个 HC-SR04 超声波，防止倒车撞到东西。
 - **`main.py`**：系统主控制循环入口（支持帧率控制、键盘/系统信号安全中断退出以及调试窗口可视化）。
 - **`streamer.py`**：基于标准库的 MJPEG 网页推流，以及调试控制台的 HTTP 控制 API（无需额外 pip 依赖）。
 - **`webcontrol.py`**：远程调试状态机与可调参数白名单。线程安全、不触碰硬件，是权限判定与参数校验的唯一权威。
@@ -61,45 +61,54 @@ python3 test_hardware.py
 
 ## 🎮 运行模式
 
-### 1. 局域网 Web 实时流模式（推荐：直接在电脑/手机浏览器中查看）
-在树莓派上启动推流：
+所有设置都在 `config.py` 里，命令行只有一个参数 `--debug`（见第 6 节）。
+
 ```bash
-python3 main.py --stream
+python3 main.py
 ```
-然后在电脑或手机浏览器中打开（需与树莓派处于同一 Wi-Fi）：
+
+| `config.py` 里的设置 | 默认值 | 作用 |
+|---|---|---|
+| `StreamConfig.enable_stream` | `False` | 浏览器实时画面 |
+| `StreamConfig.port` | `8080` | 网页端口 |
+| `ControlConfig.base_throttle` | `0.3` | 巡航油门 |
+| `VisionConfig.detection_mode` | `"edge_contours"` | 赛道感知模式 |
+| `DepthCameraConfig.enable_depth` | `True` | 前方测距、急停和自动脱困 |
+| `SideGuideConfig.enable` | `False` | 双目左右远近辅助转向 |
+| `AppConfig.show_window` | `False` | 本地 OpenCV 窗口 |
+| `AppConfig.target_loop_hz` | `30` | 主循环频率 |
+
+### 1. 局域网 Web 实时流模式（推荐：直接在电脑/手机浏览器中查看）
+把 `StreamConfig.enable_stream` 设为 `True` 后启动，再用与树莓派同一 Wi-Fi 的设备打开：
 ```text
 http://<RaspberryPiIP>:8080
 ```
 > 页面将显示车辆摄像头实时前视图、赛道中心线识别轨迹以及实时遥测数据（FPS、实时转向角 Steer、实时油门 Thr）。
-> 可自定义端口：`python3 main.py --stream --port 8080 --throttle 0.32`
 >
 > 推流默认 15 fps（`config.py` 里的 `StreamConfig.fps`）。车和浏览器共用同一条 Wi-Fi，
 > 画面占掉的带宽就是驾驶指令让出去的余量 —— 手动驾驶时指令迟到超过 0.8 秒车就会被死手
 > 按住，所以调高它要谨慎。
 
 ### 2. 竞赛实车运行（最高速度无界面模式，最高帧率）
-```bash
-python3 main.py --throttle 0.32
-```
+关闭推流和本地窗口，不要加 `--debug`。
 
 ### 3. 本地桌面 GUI 调试模式（需要 HDMI 屏幕或 X11 转发）
-```bash
-python3 main.py --display
-```
+把 `AppConfig.show_window` 设为 `True`。
 
-### 4. 启用侧面超声波/红外传感器避障
-```bash
-python3 main.py --stream --enable-sensors
-```
+### 4. 车尾超声波传感器
+不需要设置：启动时自动检测，没装的会被忽略。车尾 `SensorConfig.rear_stop_cm`（20 厘米）
+以内有东西就停止倒车，自动脱困和手动驾驶都生效。实时查看读数：`python3 sensors.py`。
+
+#### 双目左右远近辅助转向
+把 `SideGuideConfig.enable` 设为 `True`。它比较左右两侧哪边更近，向更空旷的一侧转，
+并与视觉误差混合。画面底部显示 `Side: +0.30`（正数 = 左侧更近，向右转）。
+不需要同时开 `DepthCameraConfig.enable_depth`。
 
 ### 5. 切换赛道感知模式
+把 `VisionConfig.detection_mode` 设为其中之一：
 - `edge_contours`（默认，双侧赛道墙/边界检测和自适应走廊中心线跟踪）
 - `lane_line`（亮色引导线/白线模式，支持 HSV 和自适应高亮分割）
 - `color_mask`（深色赛道/深色沥青模式）
-
-```bash
-python3 main.py --mode lane_line --throttle 0.35
-```
 
 ### 6. 网页调试控制台 —— 实时调参 + 手动驾驶（仅限测试）
 
@@ -109,11 +118,10 @@ python3 main.py --mode lane_line --throttle 0.35
 
 | 启动命令 | 网页显示 | 车辆行为 |
 |---|---|---|
-| `python3 main.py --stream` | 只有摄像头画面 | 自主循线（与原有行为完全一致） |
-| `python3 main.py --stream --allow-tuning` | 画面 + **Tuning** 标签页 | 自主循线，参数可热改 |
-| `python3 main.py --stream --allow-manual` | 画面 + **Tuning** + **Manual Drive** | 启动后停在 **PAUSED** 等人操作 |
+| `python3 main.py` | 只有摄像头画面（需开启 `enable_stream`） | 自主循线 |
+| `python3 main.py --debug` | 画面 + **Tuning** + **Manual Drive** | 启动后停在 **PAUSED** 等人操作 |
 
-`--allow-manual` 隐含 `--allow-tuning`。
+`--debug` 会自动开启网页。想让车一边循线一边调参，在网页上按 **START AUTONOMOUS**。
 
 **界面语言**
 
@@ -163,8 +171,8 @@ python3 main.py --mode lane_line --throttle 0.35
   网络恢复后油门从零重新爬升，而不是把攒下的那一脚一次性放出去。
 - **服务端钳位。** 操作员输入被限制在 `RemoteConfig.max_manual_throttle`（0.40），
   刻意低于自主驾驶的 `max_throttle`（0.50）：手动模式永远不可能比自主模式更快。
-- **紧急制动始终生效。** 手动模式下侧壁转向修正被关闭（转向权威归操作员），
-  但近距离紧急停车仍然凌驾于所有模式之上。
+- **紧急制动始终生效。** 手动模式下，深度相机仍会阻止向前撞上障碍，车尾超声波仍会
+  阻止倒车撞上障碍。只有自主驾驶时车才会自动倒车。
 - **视频画面会标注模式。** 只要不是自主驾驶，画面顶部就会出现横幅：
   `MANUAL CONTROL - NOT AUTONOMOUS`、`PAUSED` 或 `DEADMAN - COMMANDS LOST`。
   自主驾驶时画面保持干净。
@@ -177,8 +185,7 @@ python3 main.py --mode lane_line --throttle 0.35
 `show_debug_window`、`esc_arm_time` 以及所有 `SensorConfig` 阈值。行驶中翻转方向
 开关等于满舵反向或全速倒车，而传感器阈值本身就是碰撞规避层。
 
-**比赛时不要使用任何新参数。** 比赛命令是 `python3 main.py --throttle 0.32`，
-行为与加入本功能之前完全一致。
+**比赛时不要加 `--debug`。** 比赛命令是 `python3 main.py`。
 
 ---
 
@@ -195,11 +202,11 @@ python3 main.py --mode lane_line --throttle 0.35
 3. **视觉感知区域（ROI）**：
    - `roi_top_ratio`：默认 `0.45`（忽略天花板和远处赛道背景，聚焦车头前方路面）。
    - `roi_bottom_ratio`：默认 `0.95`（忽略车头保险杠阴影）。
-4. **左/右传感器避障连接**：
-   - 超声波左侧默认引脚：TRIG `GPIO 23`，ECHO `GPIO 24`
-   - 超声波右侧默认引脚：TRIG `GPIO 27`，ECHO `GPIO 22`
-   - 红外传感器默认引脚：左 `GPIO 17`，右 `GPIO 18`
-5. **在浏览器中实时调参**（`--allow-tuning`）：
+4. **车尾超声波接线**（括号内为物理脚号）：
+   - 左：TRIG `GPIO 5`（29），ECHO `GPIO 6`（31）
+   - 右：TRIG `GPIO 16`（36），ECHO `GPIO 26`（37）
+   - 普通 HC-SR04 用 5V 供电，每个 ECHO 都要经 1k / 2k 电阻分压到 3.3V。
+5. **在浏览器中实时调参**（`--debug`）：
    **Tuning** 标签页修改的就是 `config.py` 里那些值，改完立即生效 —— 车辆仍在自主循线。
    这是在真实赛道上找 PID 参数最快的方式，不用在维修区里靠猜；视频上方的遥测条会
    立刻反映每次修改的效果。
