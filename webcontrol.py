@@ -143,14 +143,18 @@ TUNABLES: Tuple[Param, ...] = (
           label_zh="弯道减速", group_zh="速度"),
     Param("control.reverse_throttle", "Reverse throttle", "Speed", "float", -0.5, 0.0, 0.01,
           label_zh="倒车油门", group_zh="速度"),
-    Param("remote.reverse_engage_pulse", "Reverse engage pulse", "Speed", "float", -1.0, -0.3, 0.01,
-          note="Short kick that puts the ESC into reverse. Weaker surges less; too weak never reverses.",
-          label_zh="倒车入档脉冲", group_zh="速度",
-          note_zh="让电调进入倒车的短促一脚。越弱起步越不冲；太弱则倒不了车。"),
-    Param("remote.reverse_engage_s", "Reverse engage time", "Speed", "float", 0.05, 0.6, 0.01,
-          note="Length of that kick in seconds.",
-          label_zh="入档脉冲时长", group_zh="速度",
-          note_zh="这一脚持续的秒数。"),
+    Param("remote.reverse_engage_pulse", "Reverse brake tap", "Speed", "float", -1.0, -0.1, 0.01,
+          note="The ESC reverses only after tap, neutral, then throttle. Must be stronger than -0.1.",
+          label_zh="倒车前轻点", group_zh="速度",
+          note_zh="电调要先点一下负油门、回中，再给负油门才会倒车。必须强于 -0.1。"),
+    Param("remote.reverse_engage_s", "Brake tap time", "Speed", "float", 0.05, 0.6, 0.01,
+          note="Seconds. Lengthen if the car does not reverse.",
+          label_zh="轻点时长", group_zh="速度",
+          note_zh="单位秒。倒不了车就加长。"),
+    Param("remote.reverse_neutral_s", "Neutral time", "Speed", "float", 0.05, 0.6, 0.01,
+          note="Seconds in neutral after the tap. Lengthen if the car does not reverse.",
+          label_zh="回中时长", group_zh="速度",
+          note_zh="轻点之后回中的秒数。倒不了车就加长。"),
 
     Param("control.steering_trim", "Steering trim", "Steering", "float", -0.3, 0.3, 0.005,
           note="Hardware zero-point calibration.",
@@ -247,6 +251,18 @@ def _py_repr(value) -> str:
     return str(value)   # fallback, unlikely for our fields
 
 
+def reverse_engage_throttle(remote: RemoteConfig, elapsed: float) -> Optional[float]:
+    """
+    Throttle `elapsed` seconds into a reverse: brake tap, neutral, then None once the
+    ESC is ready to take the requested value. See reverse_engage_pulse in config.py.
+    """
+    if elapsed < remote.reverse_engage_s:
+        return max(-1.0, min(0.0, remote.reverse_engage_pulse))
+    if elapsed < remote.reverse_engage_s + remote.reverse_neutral_s:
+        return 0.0
+    return None
+
+
 class RemoteState:
     """
     Thread-safe bridge between the HTTP handler threads and the main control loop.
@@ -266,8 +282,8 @@ class RemoteState:
         self._steering = 0.0
         self._throttle = 0.0
         self._last_cmd_ts: Optional[float] = None   # time.monotonic() domain
-        # Deadline of the ESC reverse-engage pulse; 0 means no pulse is running.
-        self._reverse_engage_until = 0.0
+        # When the current reverse began; None while not reversing.
+        self._reverse_since: Optional[float] = None
         self._reset_pid_requested = True
         self._logged_source: Optional[str] = None
         self._telemetry: dict = {}
@@ -296,15 +312,15 @@ class RemoteState:
                 stale = (self._last_cmd_ts is None) or \
                         (now - self._last_cmd_ts > self.remote.deadman_timeout_s)
                 if stale:
+                    self._reverse_since = None      # The ESC must be engaged again.
                     source, command = SOURCE_DEADMAN, DriveCommand(SOURCE_DEADMAN, 0.0, 0.0)
                 else:
                     source = SOURCE_MANUAL
                     throttle = self._throttle
-                    if now < self._reverse_engage_until:
-                        # The ESC only latches into reverse on a strong step; after
-                        # that the operator's own value holds the car there. Clamped
-                        # so a mistyped config can never turn the pulse into forward.
-                        throttle = max(-1.0, min(0.0, self.remote.reverse_engage_pulse))
+                    if self._reverse_since is not None:
+                        engage = reverse_engage_throttle(self.remote, now - self._reverse_since)
+                        if engage is not None:
+                            throttle = engage
                     command = DriveCommand(SOURCE_MANUAL, self._steering, throttle)
 
             changed = source != self._logged_source
@@ -342,7 +358,7 @@ class RemoteState:
                 self._mode = MODE_MANUAL
                 self._steering = 0.0
                 self._throttle = 0.0
-                self._reverse_engage_until = 0.0
+                self._reverse_since = None
                 # Arming alone must not move the car: require a fresh drive command.
                 self._last_cmd_ts = None
                 self._reset_pid_requested = True
@@ -356,7 +372,7 @@ class RemoteState:
                 self._mode = MODE_PAUSED
                 self._steering = 0.0
                 self._throttle = 0.0
-                self._reverse_engage_until = 0.0
+                self._reverse_since = None
                 self._last_cmd_ts = None
                 self._reset_pid_requested = True
 
@@ -395,16 +411,13 @@ class RemoteState:
                                        self.remote.max_manual_reverse,
                                        self.remote.max_manual_throttle)
             now = time.monotonic()
-            # A press that crosses into reverse needs the ESC engage pulse -- see
+            # A press that crosses into reverse starts the ESC engage sequence -- see
             # reverse_engage_pulse in config.py. Crossing back out cancels it, so
             # letting go of S stops the car the same way letting go of W does.
-            if new_throttle < 0.0 <= self._throttle:
-                self._reverse_engage_until = now + self.remote.reverse_engage_s
-                logging.info("Reverse engage pulse %.2f for %.0f ms.",
-                             self.remote.reverse_engage_pulse,
-                             self.remote.reverse_engage_s * 1000.0)
-            elif new_throttle >= 0.0:
-                self._reverse_engage_until = 0.0
+            if new_throttle >= 0.0:
+                self._reverse_since = None
+            elif self._reverse_since is None:
+                self._reverse_since = now
 
             self._throttle = new_throttle
             self._last_cmd_ts = now

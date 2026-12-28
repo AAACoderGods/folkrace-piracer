@@ -295,7 +295,7 @@ class DepthCameraConfig:
 
     # 急停后的自动脱困（仅自动驾驶时）：停车 -> 等待 -> 重新读数 ->
     # 误报则继续前进，确认有障碍则倒车，直到前方距离大于 recovery_clear_mm。
-    # 倒车油门用 ControlConfig.reverse_throttle，入档脉冲用 RemoteConfig.reverse_engage_*。
+    # 倒车油门用 ControlConfig.reverse_throttle，入档时序见 RemoteConfig.reverse_engage_*。
     recovery_enable: bool = True
     recovery_wait_s: float = 1.0
     recovery_clear_mm: float = 600.0
@@ -462,20 +462,14 @@ class RemoteConfig:
     max_manual_reverse: float = -0.25
     max_manual_steering: float = 1.0
 
-    # The ESC latches into reverse: it has to see one strong step into the negative
-    # range before a small value can hold the car there. Measured on the car --
-    # walking down through -0.2, -0.4, ... never engages it; a neutral -> -0.90
-    # step does; and once engaged, -0.25 keeps the car reversing.
-    #
-    # A fresh press into reverse therefore sends this pulse for reverse_engage_s
-    # before the operator's own value takes over. It deliberately exceeds
-    # max_manual_reverse, which is why it is a separate field rather than a clamp.
-    #
-    # The pulse is also felt as a surge before the car settles to the held value, so
-    # keep it as weak as still engages. A step to -0.50 engaged on the bench; -1.00
-    # is the original value to go back to if the car stops reversing.
-    reverse_engage_pulse: float = -0.60
-    reverse_engage_s: float = 0.35
+    # The ESC reads the first negative signal as "brake". It reverses only on the
+    # second one, after a return to neutral. Every reverse therefore starts with:
+    #   reverse_engage_pulse for reverse_engage_s  (must be stronger than -0.1)
+    #   neutral              for reverse_neutral_s
+    # and then the requested value. Used by manual driving and by the recovery.
+    reverse_engage_pulse: float = -0.20
+    reverse_engage_s: float = 0.15
+    reverse_neutral_s: float = 0.15
 
 
 @dataclass

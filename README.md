@@ -168,9 +168,9 @@ Throttle **ramps**: it reaches its cap in about 0.45 s and returns to zero in ab
 0.2 s, so a quick tap barely does anything — hold the key to see the car move.
 Steering goes straight to full lock and straight back to centre.
 
-Reversing starts with a short kick, because the ESC only enters reverse on a strong
-step. If the start is too fierce, weaken **Reverse engage pulse** in the Tuning tab
-(towards -0.5); if the car no longer reverses, strengthen it (towards -1.0).
+The ESC reverses only after a short negative tap and a return to neutral, so reverse
+starts about 0.3 s after the key goes down. If the car does not reverse, lengthen
+**Brake tap time** and **Neutral time** in the Tuning tab.
 
 A gauge strip is overlaid on the bottom of the picture: the steering dot tracks your
 steering, the throttle bar tracks throttle (green forward, amber reverse). It only

@@ -19,7 +19,7 @@ from vision import RoadPerception
 from controller import VehicleController
 from sensors import RearSensors
 from streamer import WebStreamer
-from webcontrol import RemoteState, SOURCE_AUTO, SOURCE_MANUAL, SOURCE_PAUSED
+from webcontrol import RemoteState, reverse_engage_throttle, SOURCE_AUTO, SOURCE_MANUAL, SOURCE_PAUSED
 from oled import OLEDDisplay
 
 try:
@@ -207,10 +207,11 @@ class DepthGuard:
             self._hold(now)
             return 0.0, 0.0, True
 
-        # The ESC only latches into reverse on a strong step from neutral, which the
-        # HOLD phase has just provided. Clamped so config can never mean forward.
-        engaging = now - self._since < self.remote.reverse_engage_s
-        reverse = self.remote.reverse_engage_pulse if engaging else self.control.reverse_throttle
+        # HOLD has just kept the ESC in neutral, so the engage sequence starts clean.
+        # Clamped so config can never mean forward.
+        reverse = reverse_engage_throttle(self.remote, now - self._since)
+        if reverse is None:
+            reverse = self.control.reverse_throttle
         reverse = max(-1.0, min(0.0, reverse))
         return 0.0, -reverse if self.control.invert_throttle else reverse, False
 

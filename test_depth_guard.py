@@ -64,8 +64,10 @@ class DepthGuardTests(unittest.TestCase):
                 self.cam.mm += 12.0
         out = self.run_for(3.0, on_step=physics)
         reverse = [t for t in out if t < 0.0]
-        self.assertEqual(reverse[0], self.cfg.remote.reverse_engage_pulse)  # ESC engage pulse first,
-        self.assertEqual(reverse[-1], -0.25)        # then the normal reverse value.
+        # The ESC needs tap, neutral, then the normal reverse value.
+        start = out.index(reverse[0])
+        phases = [v for i, v in enumerate(out[start:]) if i == 0 or v != out[start + i - 1]]
+        self.assertEqual(phases[:3], [self.cfg.remote.reverse_engage_pulse, 0.0, -0.25])
         self.assertGreater(self.cam.mm, self.cfg.depth.recovery_clear_mm)
         self.assertLess(self.cam.mm, 750.0)
         self.assertGreater(out[-1], 0.0)
@@ -73,7 +75,7 @@ class DepthGuardTests(unittest.TestCase):
     def test_stuck_car_gives_up_after_the_attempt_limit(self):
         self.cam.mm = 200.0
         out = self.run_for(30.0)
-        starts = sum(b < 0.0 <= a for a, b in zip(out, out[1:]))
+        starts = sum(b == -0.25 != a for a, b in zip(out, out[1:]))
         self.assertEqual(starts, 3)
         self.assertEqual(set(out[-150:]), {0.0})
         self.cam.mm = 1000.0
@@ -84,7 +86,7 @@ class DepthGuardTests(unittest.TestCase):
         self.run_for(0.2)
         self.cam.mm = None
         out = self.run_for(8.0)
-        self.assertEqual(sum(b < 0.0 <= a for a, b in zip(out, out[1:])), 1)
+        self.assertEqual(sum(b == -0.25 != a for a, b in zip(out, out[1:])), 1)
         self.assertEqual(out[-1], 0.3)
 
     def test_frozen_camera_never_keeps_reversing(self):

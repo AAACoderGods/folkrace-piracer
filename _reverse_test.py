@@ -31,8 +31,10 @@ def main():
     assert cmd.throttle == remote.reverse_engage_pulse, cmd
     print("2 ok: pulse held through the window")
 
-    # 3. Window over -> operator's own value.
+    # 3. Tap over -> neutral, then the operator's own value.
     cmd = state.resolve(t0 + remote.reverse_engage_s + 0.01)
+    assert cmd.throttle == 0.0, cmd
+    cmd = state.resolve(t0 + remote.reverse_engage_s + remote.reverse_neutral_s + 0.01)
     assert cmd.throttle == -0.25, cmd
     print("3 ok: falls back to operator value", cmd.throttle)
 
