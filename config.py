@@ -187,11 +187,10 @@ class DepthCameraConfig:
     # 同一点在左眼比右眼低多少 / 画面高度（1080 高时约 5 px）。
     stereo_vertical_offset_ratio: float = 0.0047
 
-    # Physical alternative to the measured scale: if the module's datasheet
-    # gives the lens focal length (pixels) and the baseline (mm), the product
-    # is the same number. Only used when stereo_scale_mm_px is 0.
+    # 两个镜头中心的间距（mm），用来换算障碍的左右位置，不影响测距。
+    stereo_baseline_mm: float = 65.0
+    # 镜头焦距（像素）。仅当 stereo_scale_mm_px 为 0 时，用 焦距 x 间距 作为 scale。
     stereo_focal_px: float = 0.0
-    stereo_baseline_mm: float = 0.0
 
     # SGBM 的算法变体，取值 "sgbm" / "3way" / "hh" / "hh4"。
     #
@@ -274,30 +273,13 @@ class DepthCameraConfig:
     min_depth_mm: float = 150.0
     max_depth_mm: float = 5000.0
 
-    # The forward scan band, as fractions of the frame.
-    # 纵向中心：0.70 大致是车头前 1 米处的地面。
-    obstacle_scan_y_ratio: float = 0.70
-    # 纵向厚度：以 obstacle_scan_y_ratio 为中心，向上/下各延伸这个比例。
-    # 0.15 意味着实际扫描的是 55%-85% 高度的一条带，而不是一行——
-    # 单行一旦落在白墙、反光区、车头阴影上就整次失效，这就是旧代码
-    # "很多时候没读数"的主要原因之一。
-    obstacle_scan_band_height_ratio: float = 0.15
-    # 横向宽度：画面中心这条比例的宽度用于测距。
-    obstacle_scan_width_ratio: float = 0.50
-
-    # 一次有效测量至少需要多少像素。
-    # 前方空旷时大部分像素超出量程，剩下的零星错误匹配会被当成近处障碍而误刹车。
-    # 100 约为 320x240 扫描带的 1%；0.3 米处 5 厘米宽的物体远多于此。
-    obstacle_min_valid_pixels: int = 100
-
-    # 取分位数而不是 min()。
-    #
-    # 语义：把所有在 [min, max] 范围内的像素排序，取第 P 百分位的值。
-    # 10 意味着"前方有 10% 的像素比这个距离更近"——比 min() 更抗单个错误
-    # 匹配点，比中位数更保守（不会因为一两个远处点而漏掉真障碍）。
-    #
-    # 如果误刹车频发，降低到 5；如果真障碍检测不够灵敏，提高到 20-30。
-    obstacle_percentile: float = 10.0
+    # 参与判断的画面高度范围（0 = 顶部，1 = 底部）。地面会自动排除，不用刻意避开。
+    obstacle_top_ratio: float = 0.30
+    obstacle_bottom_ratio: float = 0.85
+    # 车要通过的通道宽度，应等于车身最宽处。通道外的东西（侧墙、旁边的手）不算障碍。
+    obstacle_path_width_mm: float = 160.0
+    # 通道内的障碍至少要有这么宽才算，避免斜着靠近侧墙时误停。
+    obstacle_min_width_mm: float = 40.0
 
     # Distance thresholds in mm. Below emergency_stop_mm the car is commanded to
     # (0, 0) immediately; below warning_mm it is only speed-limited.

@@ -51,6 +51,54 @@ class RecordedFrameRangingTests(unittest.TestCase):
         self.assertIsNone(self.cam.measure_obstacle_mm(self.depth(blank)))
 
 
+class ObstacleInPathTests(unittest.TestCase):
+    """measure_obstacle_mm on computed depth maps: camera 130 mm up, floor, open end."""
+
+    F = 255.0       # Focal length in px at 320 wide: stereo_scale / stereo_baseline.
+    EYE_X = -32.5   # The left eye sits half a baseline left of the car's centre.
+
+    def setUp(self):
+        self.cam = DepthCamera(DepthCameraConfig())
+
+    def measure(self, boxes=(), wall_x=None, horizon=0.31):
+        x = (np.arange(320) + 0.5 - 160.0)[None, :] / self.F
+        y = (np.arange(240) + 0.5 - 240.0 * horizon)[:, None] / self.F
+        with np.errstate(divide="ignore", invalid="ignore"):
+            depth = np.broadcast_to(np.where(y > 0, 130.0 / y, 4000.0), (240, 320)).copy()
+            if wall_x is not None:
+                wall = np.broadcast_to((wall_x - self.EYE_X) / x, depth.shape)
+                hit = (wall > 0) & (y * wall > -70.0)
+                depth[hit] = np.minimum(depth, wall)[hit]
+        for left, right, z in boxes:
+            lateral = self.EYE_X + x * z
+            hit = (lateral > left) & (lateral < right) & (y * z > -90.0) & (depth > z)
+            depth[hit] = z
+        return self.cam.measure_obstacle_mm(np.minimum(depth, 4000.0).astype(np.float32))
+
+    def assert_clear(self, distance):
+        if distance is not None:
+            self.assertGreater(distance, self.cam.config.warning_mm)
+
+    def test_empty_floor_is_not_an_obstacle(self):
+        for horizon in (0.25, 0.31, 0.42):
+            self.assert_clear(self.measure(horizon=horizon))
+
+    def test_wall_or_hand_5_cm_beside_the_car_is_ignored(self):
+        for side in (-1, 1):
+            self.assert_clear(self.measure(wall_x=side * 130.0))
+            for z in (160.0, 220.0, 290.0):
+                self.assert_clear(self.measure([sorted((side * 130.0, side * 220.0)) + [z]]))
+
+    def test_anything_in_the_path_is_measured(self):
+        for box in ((-300, 300), (10, 300), (-300, -10), (-30, 30)):
+            for z in (180.0, 250.0, 290.0, 500.0):
+                distance = self.measure([(*box, z)])
+                self.assertIsNotNone(distance, (box, z))
+                # The strip of floor at its foot may count too: early, never late.
+                self.assertGreater(distance, z * 0.87, (box, z))
+                self.assertLess(distance, z * 1.03, (box, z))
+
+
 class DepthCameraUnitTests(unittest.TestCase):
     def test_fit_recovers_scale_and_offset(self):
         scale, offset = 24000.0, 1.5

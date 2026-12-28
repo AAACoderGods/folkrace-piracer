@@ -51,7 +51,7 @@ from typing import List, Optional, Tuple
 import numpy as np
 
 from config import DepthCameraConfig
-from stereo_match import MATCH_W, aligned_disparity, max_disparity
+from stereo_match import MATCH_H, MATCH_W, aligned_disparity, max_disparity
 
 # Each backend is probed once at import.
 try:
@@ -68,6 +68,11 @@ except ImportError:
     cv2 = None
     _CV2_AVAILABLE = False
 
+
+# Obstacle test, in cells of the MATCH_W x MATCH_H depth map.
+_CELL = 8
+_UPRIGHT_STEPS = (3, 4)     # Compare with the cells this many rows higher up...
+_UPRIGHT_RATIO = 0.88       # ...which may be at most 1 / 0.88 times as far away.
 
 # Pixel formats that actually carry 16-bit depth over UVC.
 _DEPTH_FOURCCS = {"Z16", "Y16", "Y12", "Z12", "Y14", "Y10"}
@@ -290,74 +295,60 @@ class DepthCamera:
 
     def measure_obstacle_mm(self, depth_frame: Optional[np.ndarray]) -> Optional[float]:
         """
-        Nearest valid distance on the forward scan band, in millimetres.
+        Distance in mm to the nearest thing standing in the car's path, or None.
 
-        Three things this used to get wrong:
+        The frame is reduced to the median of 8x8 cells, which removes stray matches,
+        and a cell counts only when it is
 
-        1. It scanned a single ROW, so one dead scanline -- a white wall, a dark
-           tyre, a specular reflection, a shadow under the bumper -- made the
-           entire call return None even though the rest of the frame was fine.
-           Fixed by scanning a vertical band, obstacle_scan_band_height_ratio
-           wide, centred on obstacle_scan_y_ratio.
+        * upright: the surface keeps its distance a little higher up in the picture.
+          Floor recedes instead. It fills the lower half of the view from about 30 cm
+          on, so without this test an empty track reads as an obstacle.
+        * in the path: within obstacle_path_width_mm of the car's centre line at that
+          distance. A wall beside the car is not in front of it.
 
-        2. It took min() BEFORE filtering by [min_depth_mm, max_depth_mm], so a
-           single spurious close-range match poisoned the whole band: the code
-           saw 120 mm, rejected it as out of range, and returned None -- even
-           though 99% of the band was a clean 800 mm. Fixed by filtering first,
-           then taking the statistic.
-
-        3. It took a plain min() even on the surviving pixels, which makes a
-           single erroneous match indistinguishable from a real wall and is a
-           reliable source of phantom emergency stops. Fixed by taking the
-           obstacle_percentile-th percentile: 10 by default, which is "how close
-           does the nearest 10% of the band get". That is still conservative --
-           a real obstacle covers many pixels, so it survives the percentile --
-           but a lone match does not.
-
-        Returns None when the band holds too few usable readings, which is the
-        correct answer for a camera pointed at the sky or one that has just lost
-        the device. Returning a large number there would quietly turn "no data"
-        into "no obstacle", which is the same as switching the guard off.
+        The result is the distance at which such cells add up to
+        obstacle_min_width_mm across. It can be up to 12 % short, because the strip of
+        floor at the foot of an obstacle passes the upright test too. None means no usable reading or nothing in
+        the way; it is never replaced by a large number, which would claim the path
+        had been seen to be clear.
         """
         if depth_frame is None or depth_frame.size == 0:
             return None
+        depth = np.asarray(depth_frame, dtype=np.float32)
+        if depth.shape != (MATCH_H, MATCH_W):
+            depth = cv2.resize(depth, (MATCH_W, MATCH_H), interpolation=cv2.INTER_NEAREST)
 
-        h, w = depth_frame.shape[:2]
-        if h == 0 or w == 0:
-            return None
+        rows, cols = MATCH_H // _CELL, MATCH_W // _CELL
+        cells = depth.reshape(rows, _CELL, cols, _CELL).transpose(0, 2, 1, 3)
+        cells = np.sort(cells.reshape(rows, cols, -1), axis=-1)     # Unread (0) first.
+        read = np.count_nonzero(cells > 0.0, axis=-1)
+        middle = np.minimum(cells.shape[-1] - 1, cells.shape[-1] - 1 - read // 2)
+        distance = np.take_along_axis(cells, middle[..., None], axis=-1)[..., 0]
+        distance[read < _CELL * _CELL // 4] = np.inf
 
-        # 纵向：以 obstacle_scan_y_ratio 为中心，向上下各延伸 ±band_half_h。
-        center_y = int(np.clip(self.config.obstacle_scan_y_ratio, 0.0, 1.0) * (h - 1))
-        band_half_h = max(1, int(round(h * float(self.config.obstacle_scan_band_height_ratio))))
-        y0 = max(0, center_y - band_half_h)
-        y1 = min(h, center_y + band_half_h + 1)
+        above = np.full_like(distance, np.inf)
+        for step in _UPRIGHT_STEPS:
+            above[step:] = np.minimum(above[step:], distance[:-step])
+        candidate = np.isfinite(distance) & (above * _UPRIGHT_RATIO <= distance)
+        candidate &= ((distance >= self.config.min_depth_mm)
+                      & (distance <= self.config.max_depth_mm))
+        candidate[:int(rows * self.config.obstacle_top_ratio)] = False
+        candidate[int(rows * self.config.obstacle_bottom_ratio):] = False
 
-        # 横向：画面中心的一条竖带，宽度为 obstacle_scan_width_ratio × w。
-        half_w = int(np.clip(self.config.obstacle_scan_width_ratio, 0.0, 1.0) * w / 2.0)
-        x0 = max(0, w // 2 - half_w)
-        x1 = min(w, w // 2 + half_w)
+        # Millimetres per pixel at each cell's distance. Depth is measured from the
+        # left eye, half a baseline to the left of the car's centre line.
+        baseline = float(self.config.stereo_baseline_mm)
+        focal = self._stereo_effective_scale() / self.config.stereo_width * MATCH_W / baseline
+        mm_per_px = np.where(candidate, distance, 0.0) / focal
+        offset_px = (np.arange(cols) + 0.5) * _CELL - MATCH_W / 2.0
+        lateral = offset_px * mm_per_px - baseline / 2.0
+        candidate &= np.abs(lateral) <= self.config.obstacle_path_width_mm / 2.0
 
-        if x1 <= x0 or y1 <= y0:
-            return None
-
-        band = depth_frame[y0:y1, x0:x1]
-
-        # 先按 [min_depth_mm, max_depth_mm] 过滤，再统计。
-        valid_mask = (band >= self.config.min_depth_mm) & (band <= self.config.max_depth_mm)
-        valid = band[valid_mask]
-        if valid.size < int(self.config.obstacle_min_valid_pixels):
-            return None
-
-        # 分位数抗单个错误点；语义见上方注释。
-        percentile = float(self.config.obstacle_percentile)
-        percentile = max(1.0, min(99.0, percentile))
-        try:
-            near = float(np.percentile(valid, percentile))
-        except Exception:
-            return None
-        if not (self.config.min_depth_mm <= near <= self.config.max_depth_mm):
-            return None
-        return near
+        nearest = np.where(candidate, distance, np.inf).min(axis=0)
+        nearest = np.sort(nearest[np.isfinite(nearest)])
+        width = np.cumsum(nearest / focal * _CELL)
+        enough = np.flatnonzero(width >= self.config.obstacle_min_width_mm)
+        return float(nearest[enough[0]]) if enough.size else None
 
     def depth_grid(self, depth_frame: Optional[np.ndarray]) -> Optional[dict]:
         """
