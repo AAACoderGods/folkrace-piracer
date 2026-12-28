@@ -946,6 +946,34 @@ function bindDepthReadout() {
 }
 
 /* ------------------------------------------------------------------ *
+ * Tabs
+ * ------------------------------------------------------------------ */
+
+function panelActive(name) {
+    return document.querySelector('.panel.active[data-panel="' + name + '"]') !== null;
+}
+
+function showPanel(name) {
+    // The pad is about to disappear from under the finger holding it, and a hidden
+    // button never reports pointerup: let go of everything before switching.
+    if (panelActive("manual") && name !== "manual") {
+        cancelHold();
+        releaseAxes();
+    }
+    for (const el of document.querySelectorAll(".tab, .panel")) {
+        el.classList.toggle("active", el.dataset.panel === name);
+    }
+    const dash = $("hud-dash");
+    if (dash) dash.hidden = name !== "manual";
+}
+
+function bindTabs() {
+    for (const tab of document.querySelectorAll(".tab")) {
+        tab.addEventListener("click", () => showPanel(tab.dataset.panel));
+    }
+}
+
+/* ------------------------------------------------------------------ *
  * Tuning tab
  * ------------------------------------------------------------------ */
 
@@ -1106,10 +1134,15 @@ let sendTimer = null;
 let lastFrameTime = performance.now();
 let armed = false;
 
-function releaseAll() {
+function releaseAxes() {
     for (const key of Object.keys(HELD)) HELD[key] = false;
+    for (const btn of document.querySelectorAll(".pad-btn.held")) btn.classList.remove("held");
     AXIS.steering = 0;
     AXIS.throttle = 0;
+}
+
+function releaseAll() {
+    releaseAxes();
     const manualControls = $("manual-controls");
     if (manualControls) manualControls.classList.add("off");
 }
@@ -1142,9 +1175,17 @@ function syncInputs() {
     // This function is intentionally kept separate because the DOM may contain
     // dynamically generated inputs after buildGroups.
     if (!groupsBuilt) return;
+
+    // The poll must not pull a control out of the operator's hand: skip whatever is
+    // being dragged, typed into, or still waiting for the debounce to send it.
+    const busy = new Set(pendingTune.keys());
+    for (const el of document.querySelectorAll("[data-key][data-dragging]")) busy.add(el.dataset.key);
+    const focused = document.activeElement;
+    if (focused && focused.type === "number") busy.add(focused.dataset.key);
+
     for (const el of document.querySelectorAll("[data-key]")) {
         const key = el.dataset.key;
-        if (key in STATE.params) {
+        if (key in STATE.params && !busy.has(key)) {
             el.value = STATE.params[key];
         }
     }
@@ -1208,6 +1249,8 @@ function setupManualControls() {
     document.addEventListener("keydown", (e) => {
         if (e.repeat) return;
         const key = e.key.toLowerCase();
+        // Driving keys belong to the Manual Drive tab. Space stops from anywhere.
+        if (e.code !== "Space" && !panelActive("manual")) return;
         if (key === "w" || key === "a" || key === "s" || key === "d") {
             setKey($('pad-btn[data-key="' + key + '"]'), key, true);
             e.preventDefault();
@@ -1275,6 +1318,7 @@ function setupManualControls() {
 
 applyLanguage(LANG, false);
 bindLangButtons();
+bindTabs();
 bindTuningButtons();
 bindDepthReadout();
 setupManualControls();
