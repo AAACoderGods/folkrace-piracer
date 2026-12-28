@@ -143,6 +143,14 @@ TUNABLES: Tuple[Param, ...] = (
           label_zh="弯道减速", group_zh="速度"),
     Param("control.reverse_throttle", "Reverse throttle", "Speed", "float", -0.5, 0.0, 0.01,
           label_zh="倒车油门", group_zh="速度"),
+    Param("remote.reverse_engage_pulse", "Reverse engage pulse", "Speed", "float", -1.0, -0.3, 0.01,
+          note="Short kick that puts the ESC into reverse. Weaker surges less; too weak never reverses.",
+          label_zh="倒车入档脉冲", group_zh="速度",
+          note_zh="让电调进入倒车的短促一脚。越弱起步越不冲；太弱则倒不了车。"),
+    Param("remote.reverse_engage_s", "Reverse engage time", "Speed", "float", 0.05, 0.6, 0.01,
+          note="Length of that kick in seconds.",
+          label_zh="入档脉冲时长", group_zh="速度",
+          note_zh="这一脚持续的秒数。"),
 
     Param("control.steering_trim", "Steering trim", "Steering", "float", -0.3, 0.3, 0.005,
           note="Hardware zero-point calibration.",
@@ -568,7 +576,8 @@ class RemoteState:
 
     def _reset_defaults(self) -> dict:
         """Write the dataclass defaults back field by field (never rebind the object)."""
-        defaults = {"control": ControlConfig(), "vision": VisionConfig()}
+        defaults = {"control": ControlConfig(), "vision": VisionConfig(),
+                    "remote": RemoteConfig()}
         restored: Dict[str, object] = {}
         for param in TUNABLES:
             section, _, field_name = param.key.partition(".")

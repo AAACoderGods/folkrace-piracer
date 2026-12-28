@@ -164,11 +164,13 @@ Hold to move, let go and it centres — no axis latches.
 | Emergency stop | `Space` | `■ STOP` |
 | Arm | hold `M` for 2 s | hold `HOLD TO ARM` for 2 s |
 
-Both axes **ramp** rather than stepping to full travel: throttle reaches its cap in
-about 0.45 s and steering in about the same, and releasing returns either to centre
-in 0.2–0.3 s. That is partly feel and partly the servo and ESC never taking a
-full-range hit on every key press. The trade-off is that a quick tap barely does
-anything — hold the key to see the car move.
+Throttle **ramps**: it reaches its cap in about 0.45 s and returns to zero in about
+0.2 s, so a quick tap barely does anything — hold the key to see the car move.
+Steering goes straight to full lock and straight back to centre.
+
+Reversing starts with a short kick, because the ESC only enters reverse on a strong
+step. If the start is too fierce, weaken **Reverse engage pulse** in the Tuning tab
+(towards -0.5); if the car no longer reverses, strengthen it (towards -1.0).
 
 A gauge strip is overlaid on the bottom of the picture: the steering dot tracks your
 steering, the throttle bar tracks throttle (green forward, amber reverse). It only

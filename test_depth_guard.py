@@ -64,7 +64,7 @@ class DepthGuardTests(unittest.TestCase):
                 self.cam.mm += 12.0
         out = self.run_for(3.0, on_step=physics)
         reverse = [t for t in out if t < 0.0]
-        self.assertEqual(reverse[0], -1.0)          # ESC engage pulse first,
+        self.assertEqual(reverse[0], self.cfg.remote.reverse_engage_pulse)  # ESC engage pulse first,
         self.assertEqual(reverse[-1], -0.25)        # then the normal reverse value.
         self.assertGreater(self.cam.mm, self.cfg.depth.recovery_clear_mm)
         self.assertLess(self.cam.mm, 750.0)
@@ -103,6 +103,11 @@ class DepthGuardTests(unittest.TestCase):
         self.run_for(0.2, autonomous=False)
         self.assertEqual(set(self.run_for(3.0, 0.3, autonomous=False)), {0.0})
         self.assertEqual(set(self.run_for(3.0, -0.25, autonomous=False)), {-0.25})
+
+    def test_operator_keeps_the_steering_at_an_obstacle(self):
+        self.cam.mm = 200.0
+        self.run_for(0.2, autonomous=False)
+        self.assertEqual(self.guard.apply(0.8, 0.3, False, self.now + DT), (0.8, 0.0, False))
 
     def test_leaving_autonomous_cancels_the_recovery(self):
         self.cam.mm = 200.0

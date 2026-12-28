@@ -48,16 +48,15 @@ SEND_TIMEOUT_MS = 600
 # Parameter changes are batched so dragging a slider does not emit a request per pixel.
 TUNE_DEBOUNCE_MS = 250
 
-# Axis response rates, in full-scale units per second.
+# Throttle response rates, in full-scale units per second.
 #
-# A key press is an *intent*, not a position: the browser integrates it into an
-# axis value over these rates, so the commanded steering and throttle ramp
-# instead of stepping. Two reasons this matters beyond feel -- a step to full
-# lock shock-loads the steering servo and the ESC every time a key goes down,
-# and a car that jumps straight to max_manual_throttle is unpleasant to drive
-# anywhere near a wall. Let go and the axis returns to centre on its own.
-STEER_RATE = 2.2        # key held: full lock in ~0.45 s
-STEER_RETURN = 3.5      # key released: back to centre in ~0.29 s
+# A key press is an *intent*, not a position: the browser integrates it into a
+# throttle value over these rates, because a car that jumps straight to
+# max_manual_throttle is unpleasant to drive anywhere near a wall.
+#
+# Steering is not ramped. At 10 commands a second a ramp reaches the servo as a
+# staircase of small moves, which it follows slowly and in jerks; a single step
+# lets it travel at its own full speed.
 THROTTLE_RISE = 0.9     # W held: 0 -> 0.40 in ~0.44 s
 THROTTLE_FALL = 1.8     # S held, or nothing held: brake and return to zero faster
 
@@ -631,8 +630,6 @@ const ARM_HOLD_MS = __ARM_HOLD_MS__;
 const SEND_INTERVAL_MS = __SEND_INTERVAL_MS__;
 const SEND_TIMEOUT_MS = __SEND_TIMEOUT_MS__;
 const TUNE_DEBOUNCE_MS = __TUNE_DEBOUNCE_MS__;
-const STEER_RATE = __STEER_RATE__;
-const STEER_RETURN = __STEER_RETURN__;
 const THROTTLE_RISE = __THROTTLE_RISE__;
 const THROTTLE_FALL = __THROTTLE_FALL__;
 const MAX_FRAME_DT = __MAX_FRAME_DT__;
@@ -1191,25 +1188,44 @@ function syncInputs() {
     }
 }
 
+/* One request at a time: the server handles each on its own thread, so two in
+   flight could land in the wrong order and swing the servo back for a moment.
+   Whatever changed meanwhile goes out as soon as the first one is answered. */
+let sending = false;
+let sendAgain = false;
+
 async function sendDriveCommand() {
     if (!armed || STATE.mode !== "manual") return;
-    await postJSON("/api/manual", {
-        steering: AXIS.steering,
-        throttle: AXIS.throttle
-    });
+    if (sending) { sendAgain = true; return; }
+    sending = true;
+    sendAgain = false;
+    const abort = new AbortController();
+    const timer = setTimeout(() => abort.abort(), SEND_TIMEOUT_MS);
+    try {
+        await postJSON("/api/manual", {
+            steering: AXIS.steering,
+            throttle: AXIS.throttle
+        }, abort.signal);
+    } catch (e) { /* the next tick sends a fresh one */ }
+    clearTimeout(timer);
+    sending = false;
+    if (sendAgain) sendDriveCommand();
+}
+
+function applySteering() {
+    AXIS.steering = ((HELD.d ? 1 : 0) - (HELD.a ? 1 : 0)) * STATE.limits.max_steering;
 }
 
 function updateAxis(now) {
     const dt = Math.min((now - lastFrameTime) / 1000, MAX_FRAME_DT);
     lastFrameTime = now;
 
-    // Steering
-    const steerTarget = (HELD.d ? 1 : 0) - (HELD.a ? 1 : 0);
-    const steerRate = steerTarget === 0 ? STEER_RETURN : STEER_RATE;
-    AXIS.steering = approach(AXIS.steering, steerTarget, steerRate * dt);
+    applySteering();
 
-    // Throttle
-    const throttleTarget = (HELD.w ? 1 : 0) - (HELD.s ? 1 : 0);
+    // Ramp to what the car will really accept. Winding on past the server's limit
+    // would have to be unwound again on release, with the car still driving.
+    const throttleTarget = (HELD.w ? STATE.limits.max_throttle : 0)
+        + (HELD.s ? STATE.limits.max_reverse : 0);
     const activeRate = HELD.w || HELD.s ? THROTTLE_RISE : THROTTLE_FALL;
     AXIS.throttle = approach(AXIS.throttle, throttleTarget, activeRate * dt);
 }
@@ -1229,7 +1245,8 @@ function animationLoop(now) {
         }
         const fill = $("fill-thr");
         if (fill) {
-            const pct = Math.abs(AXIS.throttle) * 100;
+            const limit = AXIS.throttle < 0 ? STATE.limits.max_reverse : STATE.limits.max_throttle;
+            const pct = limit ? clamp(AXIS.throttle / limit, 0, 1) * 100 : 0;
             fill.style.height = pct + "%";
             fill.classList.toggle("reverse", AXIS.throttle < 0);
         }
@@ -1242,6 +1259,11 @@ function setKey(el, key, down) {
     if (HELD[key] === down) return;
     HELD[key] = down;
     if (el) el.classList.toggle("held", down);
+    if (key === "a" || key === "d") {
+        // Straight to the car instead of waiting for the next frame and send tick.
+        applySteering();
+        sendDriveCommand();
+    }
 }
 
 function setupManualControls() {
@@ -1292,6 +1314,7 @@ function setupManualControls() {
                     armed = true;
                     stopSending();   // restart interval cleanly
                     startSending();
+                    pollState();     // Controls work now, not at the next poll.
                     statusLine("manual-status", t("status.armed"), "good");
                 } else {
                     statusLine("manual-status", t("status.arm_failed") + ((data && data.error) || t("common.no_response")), "bad");
@@ -1357,8 +1380,6 @@ def render_page(existing: Optional[RemoteState], accept_language: str = "") -> s
             .replace("__SEND_INTERVAL_MS__", str(SEND_INTERVAL_MS))
             .replace("__SEND_TIMEOUT_MS__", str(SEND_TIMEOUT_MS))
             .replace("__TUNE_DEBOUNCE_MS__", str(TUNE_DEBOUNCE_MS))
-            .replace("__STEER_RATE__", str(STEER_RATE))
-            .replace("__STEER_RETURN__", str(STEER_RETURN))
             .replace("__THROTTLE_RISE__", str(THROTTLE_RISE))
             .replace("__THROTTLE_FALL__", str(THROTTLE_FALL))
             .replace("__MAX_FRAME_DT__", str(MAX_FRAME_DT))

@@ -99,6 +99,31 @@ class ObstacleInPathTests(unittest.TestCase):
                 self.assertLess(distance, z * 1.03, (box, z))
 
 
+class AngledWallTests(unittest.TestCase):
+    """A flat wall to the right, `side_mm` from the car's centre, met at `angle` degrees."""
+
+    F, EYE_X = 255.0, -32.5
+
+    def measure(self, side_mm, angle):
+        c, s = np.cos(np.radians(angle)), np.sin(np.radians(angle))
+        ray = (np.arange(320) + 0.5 - 160.0) / self.F
+        row = (side_mm - c * self.EYE_X) / np.maximum(c * ray + s, 1e-6)
+        row = np.where((row >= 135.0) & (row < 5000.0), row, 0.0)
+        return DepthCamera(DepthCameraConfig()).measure_obstacle_mm(
+            np.tile(row, (240, 1)).astype(np.float32))
+
+    def test_converging_on_a_side_wall_is_left_to_the_steering(self):
+        for side_mm, angle in ((70, 20), (100, 20), (150, 20), (100, 30), (150, 30)):
+            near = self.measure(side_mm, angle)
+            self.assertTrue(near is None or near >= 300.0, f"{side_mm} mm {angle} deg: {near}")
+
+    def test_heading_into_a_wall_still_stops(self):
+        for side_mm, angle in ((150, 50), (200, 60), (220, 75), (240, 90)):
+            near = self.measure(side_mm, angle)
+            self.assertIsNotNone(near, f"{side_mm} mm {angle} deg")
+            self.assertLess(near, 300.0)
+
+
 class DepthCameraUnitTests(unittest.TestCase):
     def test_fit_recovers_scale_and_offset(self):
         scale, offset = 24000.0, 1.5

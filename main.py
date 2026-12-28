@@ -160,7 +160,9 @@ class DepthGuard:
             self.state = self.CLEAR
             if too_close and (autonomous or throttle >= 0.0):
                 self._log_stop(distance, now)
-                return 0.0, 0.0, True
+                # An operator keeps the steering: centring it here would make the servo
+                # twitch every time the reading crosses the threshold.
+                return (0.0, 0.0, True) if autonomous else (steering, 0.0, False)
             return self._limit(steering, throttle, distance)
 
         if self.state == self.CLEAR:

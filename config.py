@@ -280,6 +280,9 @@ class DepthCameraConfig:
     obstacle_path_width_mm: float = 160.0
     # 通道内的障碍至少要有这么宽才算，避免斜着靠近侧墙时误停。
     obstacle_min_width_mm: float = 40.0
+    # 墙面与车头方向的夹角小于这个值时视为侧墙，交给转向处理，不急停也不限速。
+    # 0 度 = 与车平行，90 度 = 正对车头。还是太敏感就调大，擦墙太多就调小。
+    obstacle_min_angle_deg: float = 45.0
 
     # Distance thresholds in mm. Below emergency_stop_mm the car is commanded to
     # (0, 0) immediately; below warning_mm it is only speed-limited.
@@ -465,10 +468,13 @@ class RemoteConfig:
     # step does; and once engaged, -0.25 keeps the car reversing.
     #
     # A fresh press into reverse therefore sends this pulse for reverse_engage_s
-    # before the operator's own value takes over. -1.00 / 0.35 s is the exact pulse
-    # that was verified end to end; it deliberately exceeds max_manual_reverse,
-    # which is why it is a separate field rather than a clamp.
-    reverse_engage_pulse: float = -1.00
+    # before the operator's own value takes over. It deliberately exceeds
+    # max_manual_reverse, which is why it is a separate field rather than a clamp.
+    #
+    # The pulse is also felt as a surge before the car settles to the held value, so
+    # keep it as weak as still engages. A step to -0.50 engaged on the bench; -1.00
+    # is the original value to go back to if the car stops reversing.
+    reverse_engage_pulse: float = -0.60
     reverse_engage_s: float = 0.35
 
 

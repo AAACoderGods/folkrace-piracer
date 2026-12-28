@@ -31,7 +31,11 @@ Confirm each of these:
 - [ ] During a hold, slide the finger off the button → must cancel, no MANUAL
 - [ ] Once in MANUAL, **press nothing** and wait 3 s → the wheels do not move at all (armed is not moving)
 - [ ] Hold the ▲ throttle button → wheels **ramp up** (about 0.45 s to the top); release → back to zero in about 0.2 s
-- [ ] Press ◀ / ▶ to steer → **confirm the direction matches the video**. If it is reversed, change `invert_steering` in `config.py` (it is deliberately not exposed in the web UI); releasing should let the needle walk back to centre
+- [ ] Press ◀ / ▶ to steer → **confirm the direction matches the video**. If it is reversed, change `invert_steering` in `config.py` (it is deliberately not exposed in the web UI); releasing should let the needle return to centre
+- [ ] Tap ◀ / ▶ → the servo goes to full lock in **one fast move**, not in small steps, and returns the same way
+- [ ] Hold a hand 20 cm in front of the car and press ◀ / ▶ → it still steers, it just cannot drive forward
+- [ ] Hold ▼ to reverse → no violent surge at the start, then a steady speed; if it surges or will not reverse, adjust **Reverse engage pulse**
+- [ ] Autonomous, camera about 7 cm from a side wall at about 20° → no emergency stop; facing a wall within 30 cm → it must stop
 - [ ] The gauges at the bottom of the picture follow along: the steering dot tracks ◀ ▶, the throttle bar tracks ▲ ▼ (green forward, amber reverse)
 - [ ] Keyboard: `W` `S` `A` `D`, `Space` to stop, hold `M` for 2 s to ARM
 - [ ] **Alt-Tab away while holding `W`** → wheels stop at once; after switching back, pressing a key again must work normally (the held keys have to be cleared, or that key stays stuck down)

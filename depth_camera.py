@@ -42,6 +42,7 @@ Design rules, in order of importance:
 
 import glob
 import logging
+import math
 import os
 import re
 import threading
@@ -73,6 +74,10 @@ except ImportError:
 _CELL = 8
 _UPRIGHT_STEPS = (3, 4)     # Compare with the cells this many rows higher up...
 _UPRIGHT_RATIO = 0.88       # ...which may be at most 1 / 0.88 times as far away.
+
+_RANGE_NOISE = 0.03         # Spread of the readings from one flat surface.
+_COLUMN_RANK = 2            # Take the third nearest cell of a column.
+_STRIP_MM = 5.0             # Resolution across the path.
 
 # Pixel formats that actually carry 16-bit depth over UVC.
 _DEPTH_FOURCCS = {"Z16", "Y16", "Y12", "Z12", "Y14", "Y10"}
@@ -307,7 +312,10 @@ class DepthCamera:
           distance. A wall beside the car is not in front of it.
 
         The result is the distance at which such cells add up to
-        obstacle_min_width_mm across. It can be up to 12 % short, because the strip of
+        obstacle_min_width_mm across, counting only cells at about the same distance.
+        A wall the car is merely converging on at less than obstacle_min_angle_deg
+        spreads that width over a long stretch of distance and never adds up: steering
+        clears it, and stopping would leave the car beside it. The result can be up to 12 % short, because the strip of
         floor at the foot of an obstacle passes the upright test too. None means no usable reading or nothing in
         the way; it is never replaced by a large number, which would claim the path
         had been seen to be clear.
@@ -344,10 +352,28 @@ class DepthCamera:
         lateral = offset_px * mm_per_px - baseline / 2.0
         candidate &= np.abs(lateral) <= self.config.obstacle_path_width_mm / 2.0
 
-        nearest = np.where(candidate, distance, np.inf).min(axis=0)
+        # Seen from above: the nearest surface in each strip along the path. Working in
+        # real positions matters, because a wall seen at a slant fills many cells
+        # without being any wider. The few nearest cells of a column are stray matches.
+        column = np.sort(np.where(candidate, distance, np.inf), axis=0)[_COLUMN_RANK]
+        used = np.flatnonzero(np.isfinite(column))
+        if used.size == 0:
+            return None
+        column, scale = column[used], column[used] / focal
+        centre = offset_px[used] * scale - baseline / 2.0
+        half_path = self.config.obstacle_path_width_mm / 2.0
+        strips = np.arange(-half_path + _STRIP_MM / 2.0, half_path, _STRIP_MM)
+        covers = np.abs(strips[:, None] - centre) <= scale * _CELL / 2.0
+        nearest = np.where(covers, column, np.inf).min(axis=1)
         nearest = np.sort(nearest[np.isfinite(nearest)])
-        width = np.cumsum(nearest / focal * _CELL)
-        enough = np.flatnonzero(width >= self.config.obstacle_min_width_mm)
+
+        # How many strips lie within the depth span that a surface at the limiting
+        # angle needs to cover the minimum width.
+        min_width = self.config.obstacle_min_width_mm
+        span = min_width / math.tan(math.radians(self.config.obstacle_min_angle_deg))
+        first = np.searchsorted(nearest, nearest * (1.0 - _RANGE_NOISE) - span)
+        strips_near = np.arange(1, nearest.size + 1) - first
+        enough = np.flatnonzero(strips_near * _STRIP_MM >= min_width)
         return float(nearest[enough[0]]) if enough.size else None
 
     def depth_grid(self, depth_frame: Optional[np.ndarray]) -> Optional[dict]:
