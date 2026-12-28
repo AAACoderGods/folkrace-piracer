@@ -394,7 +394,7 @@ class ControlConfig:
     # control
     kp: float = 0.65
     ki: float = 0
-    kd: float = 0.12
+    kd: float = 0.2
     base_throttle: float = 0.3
     max_throttle: float = 0.5
     min_throttle: float = 0.22
