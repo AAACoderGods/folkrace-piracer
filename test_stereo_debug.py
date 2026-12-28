@@ -45,6 +45,7 @@ except ImportError:
 # 从 config.py 读取参数，保证诊断与运行时完全一致。
 try:
     from config import DepthCameraConfig
+    from depth_camera import DepthCamera
     from stereo_match import MATCH_W, aligned_disparity, max_disparity, split_eyes
     _CFG = DepthCameraConfig()
 except ImportError as e:
@@ -140,30 +141,10 @@ def _print_stats(disp, depth, scale):
 
 
 def _print_obstacle_reading(depth):
-    """用运行时的 measure_obstacle_mm 逻辑读一次，确认整条链路通。"""
-    if depth is None:
-        print("  障碍测量    : None（没有深度图）")
-        return
-    h, w = depth.shape
-    cy = int(np.clip(_cfg("obstacle_scan_y_ratio", 0.70), 0.0, 1.0) * (h - 1))
-    band_half = max(1, int(round(h * float(_cfg("obstacle_scan_band_height_ratio", 0.15)))))
-    y0 = max(0, cy - band_half)
-    y1 = min(h, cy + band_half + 1)
-    hw = int(np.clip(_cfg("obstacle_scan_width_ratio", 0.50), 0.0, 1.0) * w / 2.0)
-    x0 = max(0, w // 2 - hw)
-    x1 = min(w, w // 2 + hw)
-    band = depth[y0:y1, x0:x1]
-    vmin = float(_cfg("min_depth_mm", 150.0))
-    vmax = float(_cfg("max_depth_mm", 5000.0))
-    valid = band[(band >= vmin) & (band <= vmax)]
-    min_px = int(_cfg("obstacle_min_valid_pixels", 100))
-    pct = float(_cfg("obstacle_percentile", 10.0))
-    if valid.size < min_px:
-        print("  障碍测量    : None（带内有效像素 %d < %d）" % (valid.size, min_px))
-        return
-    near = float(np.percentile(valid, max(1.0, min(99.0, pct))))
-    print("  障碍测量    : %.0f mm（%d 个有效像素，取第 %.0f 百分位）"
-          % (near, valid.size, pct))
+    """与实车相同的障碍判断。"""
+    near = DepthCamera(_CFG).measure_obstacle_mm(depth)
+    print("  障碍测量    : %s" % ("前方通道内没有障碍（或没有读数）" if near is None
+                               else "%.0f mm" % near))
 
 
 def main():
