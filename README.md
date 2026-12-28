@@ -2,7 +2,7 @@
 
 # WaveShare PiRacer Pro - Chalmers Folkrace Autonomous Driving Control Program
 
-This project is an autonomous line-following and road perception control system designed specifically for the **WaveShare PiRacer Pro AI Kit** to compete in the **Chalmers Robot Folkrace competition**. The system is based on **OpenCV2**, **NumPy**, **Picamera2**, and **PiRacerPro** hardware drivers, with reserved expansion interfaces for **side infrared ranging/ultrasonic obstacle avoidance sensors**.
+This project is an autonomous line-following and road perception control system designed specifically for the **WaveShare PiRacer Pro AI Kit** to compete in the **Chalmers Robot Folkrace competition**. The system is based on **OpenCV2**, **NumPy**, **Picamera2**, and **PiRacerPro** hardware drivers, with reserved expansion interfaces for **rear ultrasonic sensors**.
 
 ---
 
@@ -12,7 +12,7 @@ This project is an autonomous line-following and road perception control system 
 - **`camera.py`**: Camera abstraction wrapper (prioritizes Raspberry Pi official `Picamera2` capture, supports local OpenCV camera and synthetic frame debugging fallback without hardware).
 - **`vision.py`**: Computer vision track perception module (multi-layer horizontal slice weighted centroid scanning, adaptive/HSV track extraction, lookahead distance calculation).
 - **`controller.py`**: PID steering controller and PiRacerPro chassis control wrapper (supports corner adaptive deceleration, out-of-focus deceleration line tracking, and emergency power cutoff protection).
-- **`sensors.py`**: Left and right side ultrasonic (HC-SR04) and infrared obstacle avoidance sensor management module (wall-hugging thrust correction and emergency braking).
+- **`sensors.py`**: Two rear HC-SR04 ultrasonic sensors that stop the car from reversing into something.
 - **`main.py`**: System main control loop entry (supports frame rate control, keyboard/system signal safe interrupt exit, and debug window visualization).
 - **`streamer.py`**: Standard-library MJPEG web streamer, plus the HTTP control API for the debug console (no extra pip dependencies).
 - **`webcontrol.py`**: Remote debug state machine and the tunable-parameter whitelist. Thread-safe, touches no hardware, and is the single authority on permissions and value validation.
@@ -62,17 +62,31 @@ This script will sequentially test:
 
 ## 🎮 Running Modes
 
-### 1. LAN Web Real-time Streaming Mode (Recommended: View directly in computer/mobile browser)
-Start streaming on Raspberry Pi:
+Everything is set in `config.py`; the command line has a single flag, `--debug`
+(section 6).
+
 ```bash
-python3 main.py --stream
+python3 main.py
 ```
-Then open in computer or mobile browser (on same Wi-Fi as Raspberry Pi):
+
+| Setting in `config.py` | Default | Purpose |
+|---|---|---|
+| `StreamConfig.enable_stream` | `False` | Live video in the browser |
+| `StreamConfig.port` | `8080` | Port of that page |
+| `ControlConfig.base_throttle` | `0.3` | Cruise throttle |
+| `VisionConfig.detection_mode` | `"edge_contours"` | Track perception mode |
+| `DepthCameraConfig.enable_depth` | `True` | Forward ranging, emergency stop and recovery |
+| `SideGuideConfig.enable` | `False` | Left/right stereo steering guidance |
+| `AppConfig.show_window` | `False` | Local OpenCV window |
+| `AppConfig.target_loop_hz` | `30` | Main loop rate |
+
+### 1. LAN Web Real-time Streaming Mode (Recommended: View directly in computer/mobile browser)
+Set `StreamConfig.enable_stream = True`, run the program, then open this on the same
+Wi-Fi as the Raspberry Pi:
 ```text
 http://<RaspberryPiIP>:8080
 ```
 > The page will display real-time car camera front view, track centerline recognition trajectory, and real-time telemetry data (FPS, real-time steering angle Steer, real-time throttle Thr).
-> Customizable port: `python3 main.py --stream --port 8080 --throttle 0.32`
 >
 > The stream runs at 15 fps by default (`StreamConfig.fps` in `config.py`). The car and
 > the browser share one Wi-Fi link, so the video's share of it is bandwidth the drive
@@ -80,28 +94,27 @@ http://<RaspberryPiIP>:8080
 > deadman, so raise this one carefully.
 
 ### 2. Competition Real Car Running (Maximum speed no-interface mode, highest frame rate)
-```bash
-python3 main.py --throttle 0.32
-```
+Leave the stream and the window off, and do not use `--debug`.
 
 ### 3. Local Desktop GUI Debug Mode (Requires HDMI screen or X11 forwarding)
-```bash
-python3 main.py --display
-```
+Set `AppConfig.show_window = True`.
 
-### 4. Enable Side Ultrasonic/Infrared Sensor Obstacle Avoidance
-```bash
-python3 main.py --stream --enable-sensors
-```
+### 4. Rear Ultrasonic Sensors
+No setting needed: connected sensors are detected at startup, missing ones are ignored.
+Anything closer than `SensorConfig.rear_stop_cm` (20 cm) stops a reverse, both the
+automatic recovery and manual driving. Live readout: `python3 sensors.py`.
+
+#### Stereo side guidance (dual-lens camera)
+Set `SideGuideConfig.enable = True`. It compares how close the left and right sides are
+and steers towards the more open one, blended with the vision error. The video overlay
+shows `Side: +0.30` (positive = left side closer, steering right). It does not need
+`DepthCameraConfig.enable_depth`.
 
 ### 5. Switch Track Perception Mode
+Set `VisionConfig.detection_mode` to one of:
 - `edge_contours` (default, dual-side track wall/boundary detection and adaptive corridor centerline tracking)
 - `lane_line` (bright guideline/white line mode, supports HSV and adaptive highlight segmentation)
 - `color_mask` (dark track/dark asphalt mode)
-
-```bash
-python3 main.py --mode lane_line --throttle 0.35
-```
 
 ### 6. Web Debug Console — Live Tuning and Manual Drive (Testing Only)
 
@@ -111,11 +124,11 @@ program on the Raspberry Pi — opening the page is never enough to take control
 
 | Command | Page shows | Car does |
 |---|---|---|
-| `python3 main.py --stream` | Camera feed only | Autonomous line following (unchanged) |
-| `python3 main.py --stream --allow-tuning` | Camera feed + **Tuning** tab | Autonomous; parameters change live |
-| `python3 main.py --stream --allow-manual` | Camera feed + **Tuning** + **Manual Drive** | Starts **PAUSED** and waits for an operator |
+| `python3 main.py` | Camera feed only, if `enable_stream` is on | Autonomous line following |
+| `python3 main.py --debug` | Camera feed + **Tuning** + **Manual Drive** | Starts **PAUSED** and waits for an operator |
 
-`--allow-manual` implies `--allow-tuning`.
+`--debug` turns the web page on by itself. To tune while the car follows the line, press
+**START AUTONOMOUS** on the page.
 
 **Language**
 
@@ -175,9 +188,9 @@ appears on the **Manual Drive** tab.
 - **Server-side clamping.** Operator input is clamped to `RemoteConfig.max_manual_throttle`
   (0.40), deliberately below the autonomous `max_throttle` (0.50): manual driving can
   never outrun autonomous driving.
-- **The emergency brake always applies.** In manual mode the side-wall steering
-  correction is disabled — the operator is the steering authority — but a proximity
-  emergency stop still overrides every mode.
+- **The emergency brake always applies.** In manual mode the depth camera still blocks
+  driving forward into an obstacle, and the rear sensors still block reversing into one.
+  Only autonomous driving reverses by itself.
 - **The video overlay states the mode.** Anything other than autonomous draws a
   banner across the top of the stream: `MANUAL CONTROL - NOT AUTONOMOUS`, `PAUSED`,
   or `DEADMAN - COMMANDS LOST`. An autonomous run draws nothing.
@@ -192,8 +205,7 @@ appears on the **Manual Drive** tab.
 invert flag while driving means full opposite lock or full reverse, and the sensor
 thresholds *are* the collision-avoidance layer.
 
-**A competition run uses none of these flags.** `python3 main.py --throttle 0.32` is
-the race command, and it behaves exactly as it did before this feature existed.
+**A competition run must not use `--debug`.** The race command is `python3 main.py`.
 
 ---
 
@@ -210,11 +222,11 @@ Quick adjustments for specific venues in `config.py`:
 3. **Visual Perception Region (ROI)**:
    - `roi_top_ratio`: Default `0.45` (ignore ceiling and distant track background, focus on road surface ahead of car front).
    - `roi_bottom_ratio`: Default `0.95` (ignore car front bumper shadow).
-4. **Left/Right Sensor Obstacle Avoidance Connection**:
-   - Ultrasonic left default pins: TRIG `GPIO 23`, ECHO `GPIO 24`
-   - Ultrasonic right default pins: TRIG `GPIO 27`, ECHO `GPIO 22`
-   - Infrared sensor default pins: left `GPIO 17`, right `GPIO 18`
-5. **Live Tuning from the Browser** (`--allow-tuning`):
+4. **Rear Ultrasonic Wiring** (header pins in brackets):
+   - Left: TRIG `GPIO 5` (29), ECHO `GPIO 6` (31)
+   - Right: TRIG `GPIO 16` (36), ECHO `GPIO 26` (37)
+   - A plain HC-SR04 runs on 5 V: each ECHO needs a 1k / 2k divider down to 3.3 V.
+5. **Live Tuning from the Browser** (`--debug`):
    The **Tuning** tab edits the same values as `config.py`, applied immediately — the
    car keeps following the line while you change them. This is the fastest way to find
    PID gains on the actual track instead of guessing in the pits; the telemetry strip

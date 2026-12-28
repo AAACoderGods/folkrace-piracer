@@ -20,7 +20,7 @@ Raspberry Pi — treat anything unticked as unverified.
 Lower the speed first, so a slip of the finger cannot launch the car:
 
 - [ ] Set `RemoteConfig.max_manual_throttle` to `0.15` and `max_manual_reverse` to `-0.10` in `config.py`
-- [ ] Start: `python3 main.py --stream --allow-manual`
+- [ ] Start: `python3 main.py --debug`
 - [ ] Put the PC or phone on the same Wi-Fi as the Pi and open `http://<PiIP>:8080`
 
 Confirm each of these:
@@ -45,7 +45,7 @@ Confirm each of these:
 - [ ] Drag `ROI top` to its maximum of 0.90 → it conflicts with `ROI bottom` 0.95, so the whole batch must be refused and the slider snapped back
 - [ ] `Reset PID State` gives feedback; `Copy as config.py` copies pasteable text
 - [ ] Open the page on a **phone** and work through the ◀ ▶ ▲ ▼ buttons — releasing must stop the car (the touch `pointercancel` path has never been exercised on real hardware)
-- [ ] If ultrasonics are fitted: in manual mode, bring a board close → the emergency stop must fire (**the emergency brake stays active in every mode**)
+- [ ] If the rear ultrasonics are fitted: hold ▼ to reverse in manual mode and bring a board within 20 cm of the rear → the wheels stop; remove it, release and press again → reversing works
 - [ ] `Ctrl-C` → the log shows a safe stop, the process exits cleanly, and the motors receive no further output
 - [ ] **Restore `max_manual_throttle` / `max_manual_reverse` to `0.40` / `-0.25`**
 
@@ -53,7 +53,7 @@ Confirm each of these:
 
 A page visitor must have no way to enable control. Run these **on the Raspberry Pi** (quoting is cleanest on Linux):
 
-- [ ] Start `python3 main.py --stream`, open the page → **video only, no tabs at all**
+- [ ] Set `StreamConfig.enable_stream = True`, start `python3 main.py` (no `--debug`), open the page → **video only, no tabs at all**
 - [ ] In the same process:
       ```bash
       curl -i -X POST http://127.0.0.1:8080/api/manual -H 'Content-Type: application/json' -d '{"action":"arm"}'
@@ -64,8 +64,7 @@ A page visitor must have no way to enable control. Run these **on the Raspberry 
       ```
       → must be **403**
 - [ ] Drop the `-H 'Content-Type: ...'` and send again → must be **415**
-- [ ] Restart with `--allow-tuning` → `/api/tune` works, but `/api/manual` is **still 403**
-- [ ] Restart with `--allow-manual` → only then does `/api/manual` return 200
+- [ ] Restart with `--debug` → only then do `/api/tune` and `/api/manual` return 200
 
 > In PowerShell `curl` is an alias for `Invoke-WebRequest`, so you must write `curl.exe`,
 > and the JSON quotes need `--%` to pass through untouched — which is why testing on the
@@ -73,14 +72,14 @@ A page visitor must have no way to enable control. Run these **on the Raspberry 
 
 ## 4. Track tuning
 
-- [ ] `python3 main.py --stream --allow-tuning` (the car keeps following the line autonomously; parameters apply live)
+- [ ] `python3 main.py --debug`, then press `START AUTONOMOUS` on the page (the car follows the line; parameters apply live)
 - [ ] Tune the PID while driving, then press `Copy as config.py` when you are happy
 - [ ] Write the values back into `config.py` — tuning lives in memory only and is **lost when the program exits**
 
 ## 5. Race day
 
-- [ ] The race command is `python3 main.py --throttle 0.32`, with **none of the new flags**
-- [ ] Confirm that command still serves a plain video page and behaves exactly as it did before this feature existed
+- [ ] The race command is `python3 main.py`, **without `--debug`**; throttle and the rest are already set in `config.py`
+- [ ] Confirm that command offers no web control (a plain video page at most, if the stream is on)
 
 ---
 

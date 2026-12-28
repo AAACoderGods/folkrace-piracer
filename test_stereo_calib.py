@@ -1,18 +1,20 @@
 #!/usr/bin/env python3
 """
-DECXIN 双目深度相机标定辅助工具（纯命令行 CLI 版）。
+DECXIN 双目深度相机标定工具（SGBM，与实车使用同一份匹配代码）。
 
-用途：准确算出 DepthCameraConfig.stereo_scale_mm_px（单位 mm*px）。
-原理：depth_mm = scale_mm_px / disparity_px
-     故 scale_mm_px = depth_mm * disparity_px
-把目标放在已知距离 D（毫米），读出中心区域视差 d（像素），scale = D * d。
+    depth_mm = scale / (disparity - disparity_at_infinity)
 
-用法：
-1. 观察读数模式：python test_stereo_calib.py
-2. 标定采集模式：python test_stereo_calib.py --distance 1000
+scale 和 offset 必须一起标定，至少需要 3 个不同的已知距离：
+
+1. 实时观察读数：      python3 test_stereo_calib.py
+2. 单一距离核对误差：  python3 test_stereo_calib.py --distance 1000
+3. 用照片拟合标定值：  python3 test_stereo_calib.py --calibration-csv calibration.csv
+   CSV 两列 frame,distance_mm，格式见仓库里的 calibration.csv。
 """
 
 import argparse
+import csv
+import os
 import sys
 import time
 
@@ -38,48 +40,27 @@ except Exception:
     _CFG = None
 
 
-def _cfg(name, default):
-    """从 config.py 读取字段，若不存在则返回默认值"""
-    if _CFG is not None and hasattr(_CFG, name):
-        return getattr(_CFG, name)
-    return default
+from stereo_match import MATCH_W, aligned_disparity
 
-
-# SGBM 及预处理核心参数
-DEFAULT_NUM_DISPARITIES = int(_cfg("stereo_num_disparities", 192))
-DEFAULT_BLOCK_SIZE = int(_cfg("stereo_block_size", 15))
-DEFAULT_MIN_DISPARITY = int(_cfg("stereo_min_disparity", 0))
-DEFAULT_UNIQUENESS_RATIO = int(_cfg("stereo_uniqueness_ratio", 8))
-DEFAULT_SPECKLE_WINDOW = int(_cfg("stereo_speckle_window_size", 200))
-DEFAULT_SPECKLE_RANGE = int(_cfg("stereo_speckle_range", 2))
-DEFAULT_DISP12_MAX_DIFF = int(_cfg("stereo_disp12_max_diff", 2))
-DEFAULT_MEDIAN_BLUR = int(_cfg("stereo_median_blur", 5))
-DEFAULT_PRE_FILTER_CAP = int(_cfg("stereo_pre_filter_cap", 31))
-DEFAULT_SGBM_MODE = str(_cfg("stereo_sgbm_mode", "3way"))
-DEFAULT_CLAHE_CLIP = float(_cfg("stereo_clahe_clip_limit", 2.0))
-DEFAULT_SWAP_EYES = bool(_cfg("stereo_swap_eyes", False))
-
-# 立体极线校正矩阵
-MAP1_X = _cfg("map1_x", None)
-MAP1_Y = _cfg("map1_y", None)
-MAP2_X = _cfg("map2_x", None)
-MAP2_Y = _cfg("map2_y", None)
+if _CFG is None:
+    sys.exit("需要 config.py 才能标定")
+DEFAULT_SWAP_EYES = _CFG.stereo_swap_eyes
 
 
 # ==================== 2. 工具函数与核心算法 ====================
 def parse_args():
-    p = argparse.ArgumentParser(description="标定 DECXIN 双目相机的 stereo_scale_mm_px（命令行版）")
+    p = argparse.ArgumentParser(description="双目相机测距核对与标定")
     p.add_argument("--distance", type=float, default=None,
-                   help="目标到相机的实际距离，单位毫米（如 1000）。给了就进入标定模式，不给进入观察读数模式。")
+                   help="目标到相机的实际距离，单位毫米（如 1000）。核对该距离的测距误差；不给则实时观察。")
     p.add_argument("--device", type=str, default="",
                    help="V4L2 节点，默认自动寻找。")
     p.add_argument("--width", type=int, default=1280, help="总帧宽（双眼），默认 1280")
     p.add_argument("--height", type=int, default=480, help="帧高（单眼高），默认 480")
-    p.add_argument("--samples", type=int, default=30, help="标定采样帧数，默认 30")
+    p.add_argument("--samples", type=int, default=30, help="采样帧数，默认 30")
     p.add_argument("--swap-eyes", action="store_true", default=DEFAULT_SWAP_EYES,
                    help=f"翻转左右眼（默认随 config: {DEFAULT_SWAP_EYES}）")
-    p.add_argument("--clahe-clip", type=float, default=DEFAULT_CLAHE_CLIP,
-                   help=f"CLAHE 强度，0 关闭，默认 {DEFAULT_CLAHE_CLIP}")
+    p.add_argument("--calibration-csv", default=None,
+                   help="用多距离照片拟合标定值，列为 frame,distance_mm；frame 可相对 CSV")
     return p.parse_args()
 
 
@@ -112,117 +93,79 @@ def pick_device(preferred, width, height):
     return None
 
 
-def _sgbm_mode_flag(name):
-    key = (name or "3way").strip().lower()
-    table = {
-        "sgbm": getattr(cv2, "STEREO_SGBM_MODE_SGBM", 0),
-        "hh":   getattr(cv2, "STEREO_SGBM_MODE_HH", 1),
-        "3way": getattr(cv2, "STEREO_SGBM_MODE_SGBM_3WAY", 2),
-        "hh4":  getattr(cv2, "STEREO_SGBM_MODE_HH4", 3),
-    }
-    return table.get(key, table["3way"])
-
-
-def _build_matcher(num_disparities, block_size):
-    nd = max(16, num_disparities - num_disparities % 16)
-    bs = block_size if block_size % 2 == 1 and block_size >= 3 else 15
-    return cv2.StereoSGBM_create(
-        minDisparity=DEFAULT_MIN_DISPARITY,
-        numDisparities=nd,
-        blockSize=bs,
-        P1=8 * bs * bs,
-        P2=32 * bs * bs,
-        disp12MaxDiff=DEFAULT_DISP12_MAX_DIFF,
-        uniquenessRatio=DEFAULT_UNIQUENESS_RATIO,
-        speckleWindowSize=DEFAULT_SPECKLE_WINDOW,
-        speckleRange=DEFAULT_SPECKLE_RANGE,
-        preFilterCap=DEFAULT_PRE_FILTER_CAP,
-        mode=_sgbm_mode_flag(DEFAULT_SGBM_MODE),
-    )
-
-
-def process_stereo_geometry(gray_left, gray_right, num_disparities, block_size, clahe_clip=0.0):
-    # 1. Remap 极线校正
-    if MAP1_X is not None and MAP1_Y is not None and MAP2_X is not None and MAP2_Y is not None:
-        gray_left = cv2.remap(gray_left, MAP1_X, MAP1_Y, cv2.INTER_LINEAR)
-        gray_right = cv2.remap(gray_right, MAP2_X, MAP2_Y, cv2.INTER_LINEAR)
-
-    # 2. CLAHE 对比度增强
-    if clahe_clip > 0.0:
-        try:
-            clahe = cv2.createCLAHE(clipLimit=clahe_clip, tileGridSize=(8, 8))
-            gray_left = clahe.apply(gray_left)
-            gray_right = clahe.apply(gray_right)
-        except Exception:
-            pass
-
-    # 3. SGBM 视差计算
-    matcher = _build_matcher(num_disparities, block_size)
-    raw16 = matcher.compute(gray_left, gray_right)
-    if raw16 is None or raw16.dtype != np.int16:
+def center_disparity(frame):
+    """中心区域相对无穷远的视差 (中位数, 标准差)，匹配太少时返回 None。"""
+    disparity = aligned_disparity(frame, _CFG)
+    h, w = disparity.shape
+    patch = disparity[h // 3:2 * h // 3, w // 3:2 * w // 3]
+    valid = patch[np.isfinite(patch) & (patch > 0.0)]
+    if valid.size < patch.size * 0.2:
         return None
-
-    # 4. 斑点过滤 (填为无效标记)
-    invalid_val = (DEFAULT_MIN_DISPARITY - 1) * 16
-    try:
-        cv2.filterSpeckles(raw16, invalid_val, DEFAULT_SPECKLE_WINDOW, DEFAULT_SPECKLE_RANGE)
-    except Exception:
-        pass
-
-    # 5. 转 float 像素视差
-    raw = raw16.astype(np.float32) / 16.0
-
-    # 6. 中值滤波
-    if DEFAULT_MEDIAN_BLUR >= 3 and DEFAULT_MEDIAN_BLUR % 2 == 1:
-        try:
-            raw = cv2.medianBlur(raw, DEFAULT_MEDIAN_BLUR)
-        except Exception:
-            pass
-
-    # 7. 提取中心高可信 ROI (自动规避死区)
-    h, w = raw.shape[:2]
-    y0, y1 = int(h * 0.35), int(h * 0.65)
-    
-    dead_zone_x = DEFAULT_MIN_DISPARITY + num_disparities
-    x_start = max(int(w * 0.35), dead_zone_x)
-    x_end = max(int(w * 0.65), x_start + 20)
-
-    if x_start >= w - 10:
-        return None
-
-    patch = raw[y0:y1, x_start:x_end]
-    
-    # 8. 过滤有效点
-    mask = patch > (DEFAULT_MIN_DISPARITY + 0.1)
-    if not np.any(mask):
-        return None
-
-    valid_pixels = patch[mask]
-    return float(np.median(valid_pixels)), float(np.std(valid_pixels))
+    low, high = np.percentile(valid, [10, 90])
+    stable = valid[(valid >= low) & (valid <= high)]
+    return float(np.median(stable)), float(np.std(stable))
 
 
-def get_single_frame_disparity(frame, args):
-    h, w = frame.shape[:2]
-    if w % 2 != 0:
-        w -= 1
-        frame = frame[:, :w]
-    half = w // 2
+def to_mm(disparity):
+    return _CFG.stereo_scale_mm_px * MATCH_W / _CFG.stereo_width / disparity
 
-    if args.swap_eyes:
-        left, right = frame[:, half:], frame[:, :half]
-    else:
-        left, right = frame[:, :half], frame[:, half:]
 
-    gray_left = cv2.cvtColor(left, cv2.COLOR_BGR2GRAY)
-    gray_right = cv2.cvtColor(right, cv2.COLOR_BGR2GRAY)
-    
-    return process_stereo_geometry(gray_left, gray_right, DEFAULT_NUM_DISPARITIES, 
-                                   DEFAULT_BLOCK_SIZE, args.clahe_clip)
+def fit_calibration(samples):
+    """Fit disparity = scale / distance + offset."""
+    distances = np.asarray([sample[0] for sample in samples], dtype=np.float64)
+    disparities = np.asarray([sample[1] for sample in samples], dtype=np.float64)
+    if len(np.unique(distances)) < 3:
+        raise ValueError("至少需要 3 个不同的已知距离，建议覆盖实际使用范围")
+    if (not np.all(np.isfinite(distances)) or np.any(distances <= 0.0)
+            or not np.all(np.isfinite(disparities))):
+        raise ValueError("距离必须为正数，视差必须为有限值")
+
+    design = np.column_stack((1.0 / distances, np.ones_like(distances)))
+    scale, offset = np.linalg.lstsq(design, disparities, rcond=None)[0]
+    if scale <= 0.0:
+        raise ValueError("拟合得到的视差尺度非正，请检查左右眼顺序和样本")
+    predicted = design @ np.array([scale, offset])
+    residual = disparities - predicted
+    total = float(np.sum((disparities - np.mean(disparities)) ** 2))
+    r_squared = 1.0 - float(np.sum(residual ** 2)) / total if total > 0.0 else 0.0
+    return float(scale), float(offset), r_squared
+
+
+def fit_from_csv(csv_path):
+    at_infinity = _CFG.stereo_infinity_disparity_ratio * MATCH_W
+    base = os.path.dirname(os.path.abspath(csv_path))
+    samples = []
+    with open(csv_path, newline="", encoding="utf-8-sig") as file:
+        for row in csv.DictReader(file):
+            path = os.path.join(base, row["frame"].strip())
+            distance = float(row["distance_mm"])
+            frame = cv2.imread(path)
+            result = None if frame is None else center_disparity(frame)
+            if result is None:
+                print(f"跳过 {row['frame']}：读不出图或匹配太少")
+                continue
+            # 还原成未减 offset 的视差，这样拟合结果与当前配置无关。
+            samples.append((distance, result[0] + at_infinity))
+            print(f"{row['frame']}: 实测 {distance:.0f} mm，当前标定读数 {to_mm(result[0]):.0f} mm")
+    scale, offset, r_squared = fit_calibration(samples)
+    print(f"\n拟合 R^2={r_squared:.4f}，写入 config.py 的 DepthCameraConfig：")
+    print(f"  stereo_scale_mm_px = {scale * _CFG.stereo_width / MATCH_W:.2f}")
+    print(f"  stereo_infinity_disparity_ratio = {offset / MATCH_W:.5f}")
+    print("拟合后各样本的读数：")
+    for distance, measured in samples:
+        print(f"  实测 {distance:.0f} mm -> {scale / (measured - offset):.0f} mm")
 
 
 # ==================== 3. 主逻辑控制 ====================
 def main():
     args = parse_args()
+    _CFG.stereo_swap_eyes = args.swap_eyes
+    if args.calibration_csv:
+        try:
+            fit_from_csv(args.calibration_csv)
+        except (OSError, KeyError, ValueError) as exc:
+            sys.exit(f"标定失败：{exc}")
+        return
 
     device = pick_device(args.device, args.width, args.height)
     if device is None:
@@ -237,15 +180,14 @@ def main():
     cap.set(cv2.CAP_PROP_FPS, 30)
 
     print("-" * 50)
-    print(f"当前运行参数: numDisp={DEFAULT_NUM_DISPARITIES}, blockSize={DEFAULT_BLOCK_SIZE}, minDisp={DEFAULT_MIN_DISPARITY}")
-    print(f"滤波配置: uniqRatio={DEFAULT_UNIQUENESS_RATIO}, medianBlur={DEFAULT_MEDIAN_BLUR}, clahe={args.clahe_clip}")
+    print(f"scale={_CFG.stereo_scale_mm_px}, 无穷远视差比例={_CFG.stereo_infinity_disparity_ratio}")
     print("-" * 50)
 
     try:
         # 1. 自动采样标定模式
         if args.distance is not None:
             target_dist = args.distance
-            print(f"🎯 进入【标定计算模式】: 目标距离设为 {target_dist} mm")
+            print(f"🎯 进入【距离核对模式】: 目标距离设为 {target_dist} mm")
             print(f"正在采集 {args.samples} 帧有效数据，请保持目标静止...")
             
             valid_disparities = []
@@ -256,7 +198,7 @@ def main():
                 if not ok or frame is None:
                     continue
                     
-                res = get_single_frame_disparity(frame, args)
+                res = center_disparity(frame)
                 if res is not None:
                     median_disp, std_disp = res
                     if std_disp < 1.5:
@@ -273,12 +215,13 @@ def main():
                 time.sleep(0.03)
 
             final_disp = float(np.median(valid_disparities))
-            suggested_scale = target_dist * final_disp
+            measured = to_mm(final_disp)
             print("=" * 60)
-            print("🎉 标定采集完成！")
+            print("采集完成")
             print(f"▶ 采样平均视差: {final_disp:.3f} px")
-            print(f"▶ 推荐填入 config.py 的配置:")
-            print(f"  stereo_scale_mm_px = {suggested_scale:.2f}")
+            print(f"▶ 读数 {measured:.0f} mm，实际 {target_dist:.0f} mm，"
+                  f"误差 {(measured / target_dist - 1) * 100:+.1f}%")
+            print("单一距离不能标定；误差大时请拍 3 个以上距离，用 --calibration-csv 拟合。")
             print("=" * 60)
 
         # 2. 纯命令行实时观察模式
@@ -289,7 +232,7 @@ def main():
                 if not ok or frame is None:
                     continue
 
-                res = get_single_frame_disparity(frame, args)
+                res = center_disparity(frame)
                 if res is not None:
                     median_disp, std_disp = res
                     # ASCII 可视化视差条（最大长度 40 字符）
@@ -301,7 +244,7 @@ def main():
 
                     # 行内实时刷新
                     sys.stdout.write(
-                        f"\r[实时视差] {median_disp:6.2f} px | Std: {std_disp:4.2f} | 状态: {status} | [{bar_str:<40s}]"
+                        f"\r[实时] {to_mm(median_disp):5.0f} mm | {median_disp:6.2f} px | Std: {std_disp:4.2f} | 状态: {status} | [{bar_str:<40s}]"
                     )
                     sys.stdout.flush()
                 else:

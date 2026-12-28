@@ -37,8 +37,7 @@ Design rules, in order of importance:
 
 7. Calibration is per eye *width*.
 
-8. Disparity estimation may use either Fast-StereoNet (ONNX) when configured,
-   or the classical OpenCV SGBM/BM matcher as a fallback.
+8. Disparity comes from the aligned SGBM matcher in stereo_match.py.
 """
 
 import glob
@@ -52,6 +51,7 @@ from typing import List, Optional, Tuple
 import numpy as np
 
 from config import DepthCameraConfig
+from stereo_match import MATCH_W, aligned_disparity, max_disparity
 
 # Each backend is probed once at import.
 try:
@@ -67,14 +67,6 @@ try:
 except ImportError:
     cv2 = None
     _CV2_AVAILABLE = False
-
-# Optional ONNX Runtime for Fast-StereoNet
-try:
-    import onnxruntime as ort
-    _ORT_AVAILABLE = True
-except ImportError:
-    ort = None
-    _ORT_AVAILABLE = False
 
 
 # Pixel formats that actually carry 16-bit depth over UVC.
@@ -117,27 +109,6 @@ def _is_usb_video_node(device: str) -> bool:
     return "/usb" in real
 
 
-def _sgbm_mode_flag(name: str) -> int:
-    """
-    Resolve a config string ("sgbm"/"3way"/"hh"/"hh4") into the OpenCV constant.
-
-    Falls back to SGBM_3WAY on any unknown value, because that is the safest
-    default on a Pi: the quality difference against "hh" is small at 640x480,
-    but the runtime difference is large enough to decide whether the sampler
-    hits its target rate.
-    """
-    if cv2 is None:
-        return 0
-    key = (name or "3way").strip().lower()
-    table = {
-        "sgbm": getattr(cv2, "STEREO_SGBM_MODE_SGBM", 0),
-        "hh":   getattr(cv2, "STEREO_SGBM_MODE_HH", 1),
-        "3way": getattr(cv2, "STEREO_SGBM_MODE_SGBM_3WAY", 2),
-        "hh4":  getattr(cv2, "STEREO_SGBM_MODE_HH4", 3),
-    }
-    return table.get(key, table["3way"])
-
-
 class DepthCamera:
     """
     Facade over the available depth backends, with a uniform frame interface.
@@ -172,14 +143,6 @@ class DepthCamera:
         self._stereo_empty_warned = False
         self._depth_scale_m = 0.001
 
-        # Fast-StereoNet / optional ONNX model
-        self._fast_stereonet_session = None
-        self._using_fast_stereonet = False
-        self._fast_stereonet_input_names: List[str] = []
-        self._fast_stereonet_input_shapes: List[List[int]] = []
-        self._fast_stereonet_input_height = 0
-        self._fast_stereonet_input_width = 0
-
     # ------------------------------------------------------------------
     # Lifecycle
     # ------------------------------------------------------------------
@@ -206,22 +169,19 @@ class DepthCamera:
             if not _CV2_AVAILABLE:
                 logging.warning("Depth camera: 'stereo' requested but OpenCV is not "
                                 "installed. pip install opencv-python")
-            elif not (hasattr(cv2, "StereoSGBM_create") or hasattr(cv2, "StereoBM_create")):
+            elif not hasattr(cv2, "StereoSGBM_create"):
                 logging.warning("Depth camera: 'stereo' requested but this OpenCV "
-                                "build has neither StereoSGBM_create nor "
-                                "StereoBM_create.")
+                                "build has no StereoSGBM_create.")
             elif self._start_stereo():
                 self.backend = "stereo"
                 self.is_running = True
                 logging.info("✅ Depth camera started: stereo (UVC on %s, "
-                             "eye %dx%d, scale=%.1f mm*px, %d disparities, %s mode, "
-                             "disparity engine=%s)",
+                             "eye %dx%d, scale=%.1f mm*px, %d disparities, %s mode)",
                              self._uvc_device_in_use,
                              self.config.stereo_width, self.config.stereo_height,
                              self._stereo_effective_scale(),
                              self.config.stereo_num_disparities,
-                             self.config.stereo_sgbm_mode if self.config.stereo_use_sgbm else "BM",
-                             "Fast-StereoNet" if self._using_fast_stereonet else "SGBM/BM")
+                             self.config.stereo_sgbm_mode)
                 return
             else:
                 logging.warning("Depth camera: stereo failed to start; "
@@ -476,124 +436,33 @@ class DepthCamera:
                 eye_w, ref_w, baseline_scale, scaled)
         return scaled
 
-    def _init_fast_stereonet(self) -> bool:
-        """Try to load Fast-StereoNet ONNX model. Returns True if loaded."""
-        model_path = self.config.stereo_fast_stereonet_model
-        if not model_path or not os.path.isfile(model_path):
-            return False
-        if not _ORT_AVAILABLE:
-            logging.warning(
-                "Fast-StereoNet model configured but onnxruntime is not installed. "
-                "Falling back to SGBM.")
-            return False
-
-        try:
-            sess = ort.InferenceSession(model_path, providers=['CPUExecutionProvider'])
-            inputs = sess.get_inputs()
-            if not inputs:
-                raise RuntimeError("model has no inputs")
-
-            self._fast_stereonet_input_names = [inp.name for inp in inputs]
-            self._fast_stereonet_input_shapes = [list(inp.shape) for inp in inputs]
-
-            # Determine input height/width from model meta.
-            # Supports NCHW (4-dim) and CHW (3-dim). Dynamic dims remain 0.
-            height = 0
-            width = 0
-            first_shape = self._fast_stereonet_input_shapes[0] if self._fast_stereonet_input_shapes else None
-
-            def _extract_hw(shape):
-                if shape is None:
-                    return 0, 0
-                if len(shape) == 4:
-                    try:
-                        h = int(shape[2])
-                        w = int(shape[3])
-                    except (TypeError, ValueError):
-                        h = w = 0
-                    return h, w
-                if len(shape) == 3:
-                    try:
-                        h = int(shape[1])
-                        w = int(shape[2])
-                    except (TypeError, ValueError):
-                        h = w = 0
-                    return h, w
-                return 0, 0
-
-            height, width = _extract_hw(first_shape)
-
-            # Explicit config overrides meta
-            cfg_h = int(self.config.stereo_fast_stereonet_input_height)
-            cfg_w = int(self.config.stereo_fast_stereonet_input_width)
-            if cfg_h > 0 and cfg_w > 0:
-                height, width = cfg_h, cfg_w
-
-            self._fast_stereonet_input_height = height
-            self._fast_stereonet_input_width = width
-            self._fast_stereonet_session = sess
-            self._using_fast_stereonet = True
-
-            input_desc = []
-            for idx, inp in enumerate(inputs):
-                shape = inp.shape
-                if shape is None:
-                    shape = "dynamic"
-                input_desc.append(f"{idx}: {inp.name} {shape} {inp.type}")
-            logging.info(
-                "Depth camera: Fast-StereoNet loaded from %s\n"
-                "  input tensors: %s\n"
-                "  resolved input size: %dx%d (0 means dynamic/not fixed)",
-                model_path,
-                "; ".join(input_desc),
-                width, height)
-            return True
-        except Exception as e:
-            logging.warning(
-                f"Failed to load Fast-StereoNet model '{model_path}': {e}. "
-                "Falling back to SGBM.")
-            self._fast_stereonet_session = None
-            self._using_fast_stereonet = False
-            self._fast_stereonet_input_names = []
-            self._fast_stereonet_input_shapes = []
-            self._fast_stereonet_input_height = 0
-            self._fast_stereonet_input_width = 0
-            return False
-
     def _start_stereo(self) -> bool:
         """Bring up stereo capture, preferring to share camera.py's raw frame."""
         scale = self._stereo_effective_scale()
 
-        # Decide disparity engine: Fast-StereoNet first, else SGBM/BM
-        self._init_fast_stereonet()
-        matcher_name = "Fast-StereoNet" if self._using_fast_stereonet else "SGBM/BM"
-
         logging.info("Depth camera: stereo starting (scale=%.1f mm*px, "
-                     "disparity engine=%s, source=%s, target eye %dx%d, %d disparities, %s mode, "
+                     "source=%s, target eye %dx%d, %d disparities, %s mode, "
                      "swap_eyes=%s, CLAHE clip=%.1f)",
                      scale,
-                     matcher_name,
                      "frame_source" if self._frame_source is not None else "(none)",
                      self.config.stereo_width, self.config.stereo_height,
                      self.config.stereo_num_disparities,
-                     self.config.stereo_sgbm_mode if self.config.stereo_use_sgbm else "BM",
+                     self.config.stereo_sgbm_mode,
                      self.config.stereo_swap_eyes,
                      self.config.stereo_clahe_clip_limit)
         if scale <= 0.0:
             logging.warning(
                 "Depth camera: stereo backend is NOT calibrated. Set "
-                "DepthCameraConfig.stereo_scale_mm_px to (distance_mm * disparity_px) "
-                "measured from a target at a known distance, or set stereo_focal_px "
-                "and stereo_baseline_mm from the datasheet. Measure it with:\n"
-                "    python3 test_stereo_calib.py --distance 1000\n"
+                "DepthCameraConfig.stereo_scale_mm_px and "
+                "stereo_infinity_disparity_ratio from frames at 3+ known distances:\n"
+                "    python3 test_stereo_calib.py --calibration-csv calibration.csv\n"
                 "Refusing to run uncalibrated: a wrong scale would fake an emergency "
                 "stop or miss a real obstacle. Falling back to mock for now.")
             return False
 
         num_disp = int(self.config.stereo_num_disparities)
-        if num_disp < 16 or num_disp % 16 != 0:
-            num_disp = 128
-        closest_mm = scale / max(1, num_disp - 1)
+        closest_mm = (scale * MATCH_W / max(1, int(self.config.stereo_width))
+                      / max(1.0, max_disparity(self.config)))
         if closest_mm > self.config.emergency_stop_mm:
             logging.warning(
                 "Depth camera: stereo search range only resolves down to %.0f mm, "
@@ -759,207 +628,31 @@ class DepthCamera:
                 except Exception:
                     pass
 
-    def _disparity_from_fast_stereonet(self, left_color: np.ndarray,
-                                       right_color: np.ndarray) -> Optional[np.ndarray]:
-        """Run Fast-StereoNet ONNX model and return float32 disparity map."""
-        if self._fast_stereonet_session is None:
-            return None
-
-        h, w = left_color.shape[:2]
-        in_h = self._fast_stereonet_input_height or h
-        in_w = self._fast_stereonet_input_width or w
-
-        # Resize both eyes to the model's expected input size.
-        left_resized = cv2.resize(left_color, (in_w, in_h), interpolation=cv2.INTER_LINEAR)
-        right_resized = cv2.resize(right_color, (in_w, in_h), interpolation=cv2.INTER_LINEAR)
-
-        # Normalize to [0,1].
-        left_norm = left_resized.astype(np.float32) / 255.0
-        right_norm = right_resized.astype(np.float32) / 255.0
-
-        # Determine channel expectations from model inputs.
-        num_inputs = len(self._fast_stereonet_input_names)
-        feed = {}
-
-        if num_inputs == 2:
-            # Two inputs: left and right. Channel count may be 1 or 3.
-            # The network's first Conv2d was defined with 3 input channels, so we
-            # keep 3 channels. If a model actually expects 1 channel, it would have
-            # been exported differently and this path would need adjustment.
-            left_tensor = left_norm.transpose(2, 0, 1)[np.newaxis, ...]   # (1, C, H, W)
-            right_tensor = right_norm.transpose(2, 0, 1)[np.newaxis, ...]
-            feed[self._fast_stereonet_input_names[0]] = left_tensor
-            feed[self._fast_stereonet_input_names[1]] = right_tensor
-        else:
-            # Single concatenated input (HITNet): left then right, 6 channels,
-            # RGB order (OpenCV frames are BGR), scaled to [0,1].
-            concat = np.concatenate([left_norm[:, :, ::-1],
-                                     right_norm[:, :, ::-1]], axis=2)     # H,W,6
-            concat = concat.transpose(2, 0, 1)[np.newaxis, ...]           # (1, 6, H, W)
-            feed[self._fast_stereonet_input_names[0]] = concat
-
-        try:
-            outputs = self._fast_stereonet_session.run(None, feed)
-        except Exception as e:
-            logging.debug("Fast-StereoNet inference failed: %s", e)
-            return None
-
-        if not outputs:
-            return None
-
-        disp = np.asarray(outputs[0])
-        # Normalise to a 2D (H, W) map. HITNet's ONNX export is NHWC
-        # (1, H, W, 1); the home-made net is NCHW (1, 1, H, W). Drop the
-        # singleton batch/channel axes instead of guessing by position.
-        disp = np.squeeze(disp)
-        if disp.ndim != 2:
-            return None
-
-        # The model output is already at the input resolution (e.g. 320x240).
-        # Do NOT resize the disparity back to the original eye size here; that
-        # would change the pixel scale and break depth_mm = scale / disparity.
-        return disp.astype(np.float32)
-
     def _stereo_frame_to_depth(self, frame: Optional[np.ndarray],
                                scale: float) -> Optional[np.ndarray]:
         """
         Turn one double-wide frame into a float32 millimetre depth map, or None.
 
-        Disparity estimation uses Fast-StereoNet if configured and loadable,
-        otherwise falls back to the previous SGBM/BM path. Both paths convert
-        disparity to depth via the same calibrated scale.
+        Distances come from the aligned SGBM matcher, at MATCH_W x MATCH_H.
         """
         if frame is None or not isinstance(frame, np.ndarray) or frame.ndim != 3:
             return None
-        h, w = frame.shape[:2]
-        if w % 2 != 0:
-            w -= 1
-            frame = frame[:, :w]
-        if w < 2 or h < 8:
+        eye_w = frame.shape[1] // 2
+        if eye_w < 1 or frame.shape[0] < 8:
             return None
 
-        half = w // 2
-        # 左右眼是否翻转由 config 决定；默认保持"左前右后"。
-        if bool(getattr(self.config, "stereo_swap_eyes", False)):
-            left_color = frame[:, half:]
-            right_color = frame[:, :half]
-        else:
-            left_color = frame[:, :half]
-            right_color = frame[:, half:]
-
-        eye_w = left_color.shape[1]
-
-        # Fast-StereoNet path -- model expects colour (3-channel) input.
-        fast_stereonet_disparity = False
-        if self._using_fast_stereonet:
-            disparity = self._disparity_from_fast_stereonet(left_color, right_color)
-            fast_stereonet_disparity = disparity is not None
-            if disparity is None:
-                # If inference fails for any reason, we fall back to SGBM.
-                logging.debug("Fast-StereoNet failed, falling back to SGBM for this frame")
-        else:
-            disparity = None
-
-        if not self._using_fast_stereonet or disparity is None:
-            # SGBM/BM path uses grayscale images.
-            try:
-                left_g = cv2.cvtColor(left_color, cv2.COLOR_BGR2GRAY)
-                right_g = cv2.cvtColor(right_color, cv2.COLOR_BGR2GRAY)
-            except Exception as e:
-                logging.debug("stereo: grayscale conversion failed: %s", e)
-                return None
-
-            clip = float(getattr(self.config, "stereo_clahe_clip_limit", 0.0))
-            left_proc = left_g
-            right_proc = right_g
-            if clip > 0.0:
-                try:
-                    clahe = cv2.createCLAHE(clipLimit=clip, tileGridSize=(8, 8))
-                    left_proc = clahe.apply(left_g)
-                    right_proc = clahe.apply(right_g)
-                except Exception as e:
-                    logging.debug("stereo: CLAHE failed (non-critical): %s", e)
-
-            num_disp = int(self.config.stereo_num_disparities)
-            if num_disp < 16 or num_disp % 16 != 0:
-                num_disp = 128
-            block = int(self.config.stereo_block_size)
-            if block < 5 or block % 2 == 0:
-                block = 15
-
-            pre_filter = int(getattr(self.config, "stereo_pre_filter_cap", 31))
-            if pre_filter < 1:
-                pre_filter = 31
-
-            try:
-                if self.config.stereo_use_sgbm:
-                    p1 = 8 * block * block
-                    p2 = 32 * block * block
-                    matcher = cv2.StereoSGBM_create(
-                        minDisparity=int(self.config.stereo_min_disparity),
-                        numDisparities=num_disp,
-                        blockSize=block,
-                        P1=p1,
-                        P2=p2,
-                        disp12MaxDiff=max(0, int(self.config.stereo_disp12_max_diff)),
-                        uniquenessRatio=max(0, int(self.config.stereo_uniqueness_ratio)),
-                        speckleWindowSize=max(0, int(self.config.stereo_speckle_window_size)),
-                        speckleRange=max(0, int(self.config.stereo_speckle_range)),
-                        preFilterCap=pre_filter,
-                        mode=_sgbm_mode_flag(getattr(self.config, "stereo_sgbm_mode", "3way")),
-                    )
-                else:
-                    matcher = cv2.StereoBM_create(numDisparities=num_disp, blockSize=block)
-                raw16 = matcher.compute(left_proc, right_proc)
-            except Exception as e:
-                logging.debug("stereo: disparity matcher failed: %s", e)
-                return None
-            if raw16 is None:
-                return None
-
-            if raw16.dtype != np.int16:
-                raw16 = raw16.astype(np.int16)
-            raw16[raw16 < 0] = 0
-            try:
-                cv2.filterSpeckles(raw16, 0,
-                                   max(0, int(self.config.stereo_speckle_window_size)),
-                                   max(0, int(self.config.stereo_speckle_range)))
-            except Exception as e:
-                logging.debug("stereo: filterSpeckles failed (non-critical): %s", e)
-
-            disparity = raw16.astype(np.float32) / 16.0
-
-        # For Fast-StereoNet, the disparity map is at the model input resolution.
-        # Adjust the scale accordingly: scale_mm_px was calibrated for the
-        # original eye width, but the model sees a resized eye.
-        depth_scale = scale
-        if fast_stereonet_disparity:
-            model_w = self._fast_stereonet_input_width or eye_w
-            if eye_w > 0 and model_w > 0:
-                fast_scale = float(getattr(
-                    self.config, "stereo_fast_stereonet_scale_mm_px", 0.0))
-                if np.isfinite(fast_scale) and fast_scale > 0.0:
-                    fast_scale = self._scale_for_eye_width(fast_scale, eye_w)
-                else:
-                    fast_scale = scale
-                depth_scale = fast_scale * (float(model_w) / float(eye_w))
-            offset = float(getattr(self.config, "stereo_fast_stereonet_offset_px", 0.0))
-            if np.isfinite(offset) and offset != 0.0:
-                disparity = disparity - offset
-
-        # Common post-processing for both engines
-        median_k = int(self.config.stereo_median_blur)
-        if median_k >= 3 and median_k % 2 == 1:
-            try:
-                disparity = cv2.medianBlur(disparity, median_k)
-            except Exception as e:
-                logging.debug("stereo: medianBlur failed (non-critical): %s", e)
-
-        disparity = np.where(disparity > 0.0, disparity, 0.0)
+        try:
+            disparity = aligned_disparity(frame, self.config)
+        except Exception as e:
+            logging.debug("stereo: SGBM failed: %s", e)
+            return None
         depth = np.zeros(disparity.shape, dtype=np.float32)
-        valid = disparity > 0.0
-        if np.any(valid):
-            depth[valid] = np.clip(depth_scale / disparity[valid], 0.0, 65535.0)
+        matched = np.isfinite(disparity)
+        # At or beyond infinity: matched, but out of range rather than unread.
+        depth[matched] = 65535.0
+        near = matched & (disparity > 0.0)
+        # `scale` is for the native eye width; the match ran at MATCH_W.
+        depth[near] = np.minimum(scale * (MATCH_W / float(eye_w)) / disparity[near], 65535.0)
         return depth
 
     def _stereo_sampler_loop(self):
@@ -1029,8 +722,6 @@ class DepthCamera:
                             "  4. stereo_scale_mm_px - if the calibration constant is "
                             "wrong, every match is out of range and looks like 'no "
                             "reading'. Run test_stereo_calib.py.\n"
-                            "  5. Fast-StereoNet model input size mismatch or missing "
-                            "normalization. Check model export and config.\n"
                             "Run test_stereo_debug.py to dump the raw left/right and "
                             "disparity frames. It shows exactly which step fails.")
 
@@ -1040,12 +731,10 @@ class DepthCamera:
                     valid_px = depth[depth > 0.0]
                     median_mm = float(np.median(valid_px)) if valid_px.size else 0.0
                     logging.info(
-                        "stereo: first depth frame ready (eye %dpx, scale %.1f, engine %s): "
+                        "stereo: first depth frame ready (eye %dpx, scale %.1f): "
                         "valid pixels %.1f%%, median %.0f mm. If the ratio is low, "
-                        "the scene may be too smooth / too far / too dark, or the model "
-                        "input size is wrong.",
+                        "the scene may be too smooth / too far / too dark.",
                         eye_w, real_scale,
-                        "Fast-StereoNet" if self._using_fast_stereonet else "SGBM/BM",
                         valid_ratio * 100.0, median_mm)
 
             elif (getattr(self.config, "stereo_record_dir", "")
@@ -1101,12 +790,11 @@ class DepthCamera:
             new_file = not os.path.exists(os.path.join(out_dir, "index.csv"))
             with open(os.path.join(out_dir, "index.csv"), "a", encoding="utf-8") as f:
                 if new_file:
-                    f.write("time,file,obstacle_mm,valid_ratio,median_mm,engine\n")
-                f.write("%.3f,%s,%s,%.3f,%.0f,%s\n" % (
+                    f.write("time,file,obstacle_mm,valid_ratio,median_mm\n")
+                f.write("%.3f,%s,%s,%.3f,%.0f\n" % (
                     time.time(), name,
                     "" if obstacle is None else "%.0f" % obstacle,
-                    ratio, median_mm,
-                    "onnx" if self._using_fast_stereonet else "sgbm"))
+                    ratio, median_mm))
             self._record_saved = saved + 1
             if self._record_saved == 1:
                 logging.info("stereo: recording debug frames to %s (every %d, max %d)",

@@ -839,7 +839,7 @@ function renderTelemetry() {
     if (data.steering !== undefined) parts.push(t("telem.steer") + " " + signed(data.steering));
     if (data.throttle !== undefined) parts.push(t("telem.thr") + " " + signed(data.throttle));
     if (data.detected !== undefined) parts.push(data.detected ? t("telem.line_ok") : t("telem.line_lost"));
-    // Only present when --allow-depth-camera constructed the depth camera, so a
+    // Only present when DepthCameraConfig.enable_depth constructed the depth camera, so a
     // run without one shows no Depth item at all rather than a permanent dash.
     if (data.depth_mm !== undefined) parts.push(t("telem.depth") + " " + formatDepth(data.depth_mm));
     el.textContent = parts.length ? parts.join("  |  ") : "—";

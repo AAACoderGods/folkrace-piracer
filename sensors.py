@@ -1,263 +1,195 @@
 """
-Sensor extension module for PiRacer Pro.
-Supports Left/Right Ultrasonic sensors (HC-SR04) and Infrared (IR) distance/obstacle sensors.
-Provides safety override signals for steering and emergency braking.
+Rear ultrasonic sensors (HC-SR04) for PiRacer Pro.
+
+The camera covers the front; these answer the one question it cannot: is there room
+to reverse? They only ever stop a reverse. They do not steer and do not affect
+driving forward.
+
+There is no enable switch. An HC-SR04 raises ECHO after every trigger whether or not
+it sees anything, so a sensor that never does is not connected and is ignored. With
+none connected the car reverses exactly as it would without this module.
+
+Wiring (plain 5 V HC-SR04): ECHO must go through a 1k / 2k divider, never straight to
+a GPIO. Run `python3 sensors.py` for a live readout.
 """
 
 import logging
+import math
 import threading
 import time
-from typing import Tuple, Optional
-import numpy as np
+from typing import List, Optional
+
 from config import SensorConfig
 
 try:
     import RPi.GPIO as GPIO
-    RPI_GPIO_AVAILABLE = True
 except (ImportError, RuntimeError):
-    RPI_GPIO_AVAILABLE = False
+    GPIO = None
+
+# Replaced by the tests with a simulated clock.
+_now = time.monotonic
+_sleep = time.sleep
+
+_CM_PER_S = 34300.0 / 2.0       # There and back.
+_RISE_TIMEOUT_S = 0.010         # A connected sensor answers within about 1 ms.
+_MAX_ECHO_S = 0.025             # About 4 m, the limit of the sensor.
+_POLL_S = 0.00005               # Yield while polling: a busy loop would starve vision.
+_LOST_AFTER = 10                # Consecutive unanswered triggers.
 
 
 class UltrasonicSensor:
-    """Ultrasonic distance sensor (HC-SR04)."""
+    """One HC-SR04."""
 
-    def __init__(self, trig_pin: int, echo_pin: int):
+    def __init__(self, name: str, trig_pin: int, echo_pin: int):
+        self.name = name
         self.trig_pin = trig_pin
         self.echo_pin = echo_pin
-        self.is_initialized = False
+        self.connected = False
+        self._misses = 0
+        self._readings: List[float] = []
 
-    def init_gpio(self):
-        if RPI_GPIO_AVAILABLE:
-            try:
-                GPIO.setup(self.trig_pin, GPIO.OUT)
-                GPIO.setup(self.echo_pin, GPIO.IN)
-                GPIO.output(self.trig_pin, False)
-                self.is_initialized = True
-            except Exception as e:
-                logging.error(f"Failed to initialize Ultrasonic GPIO (trig:{self.trig_pin}, echo:{self.echo_pin}): {e}")
+    def setup(self):
+        GPIO.setup(self.trig_pin, GPIO.OUT, initial=GPIO.LOW)
+        # Pull-down: an unconnected ECHO must read as silence, not as noise.
+        GPIO.setup(self.echo_pin, GPIO.IN, pull_up_down=GPIO.PUD_DOWN)
 
-    def measure_distance(self) -> float:
-        """
-        Measure distance in centimeters.
-        Returns:
-            distance (float): distance in cm (returns 999.0 on timeout/unavailable)
-        """
-        if not RPI_GPIO_AVAILABLE or not self.is_initialized:
-            return 999.0
+    def measure(self) -> Optional[float]:
+        """Distance in cm, inf when nothing is in range, None when it did not answer."""
+        if GPIO.input(self.echo_pin):
+            return None         # Still busy with the previous pulse.
+        GPIO.output(self.trig_pin, GPIO.HIGH)
+        _sleep(0.00001)
+        GPIO.output(self.trig_pin, GPIO.LOW)
 
-        try:
-            # Send 10us trigger pulse
-            GPIO.output(self.trig_pin, True)
-            time.sleep(0.00001)
-            GPIO.output(self.trig_pin, False)
+        triggered = _now()
+        while not GPIO.input(self.echo_pin):
+            if _now() - triggered > _RISE_TIMEOUT_S:
+                return None
+            _sleep(_POLL_S)
+        rise = _now()
+        while GPIO.input(self.echo_pin):
+            if _now() - rise > _MAX_ECHO_S:
+                return math.inf
+            _sleep(_POLL_S)
+        return (_now() - rise) * _CM_PER_S
 
-            # Wait for echo high
-            pulse_start = time.time()
-            timeout = pulse_start + 0.04  # 40ms timeout (~6.8m max range)
-            while GPIO.input(self.echo_pin) == 0:
-                pulse_start = time.time()
-                if pulse_start > timeout:
-                    return 999.0
+    def sample(self):
+        """Take one measurement and update the state read by distance()."""
+        reading = self.measure()
+        if reading is None:
+            self._misses += 1
+            if self.connected and self._misses >= _LOST_AFTER:
+                self.connected = False
+                self._readings = []
+                logging.warning("Rear sensor (%s) stopped answering; check its wiring. "
+                                "Reversing is no longer guarded on that side.", self.name)
+            return
+        self._misses = 0
+        # Rebind instead of mutating: the main loop reads this from another thread.
+        self._readings = (self._readings + [reading])[-2:]
+        if not self.connected:
+            self.connected = True
+            logging.info("Rear sensor (%s) detected.", self.name)
 
-            # Wait for echo low
-            pulse_end = time.time()
-            while GPIO.input(self.echo_pin) == 1:
-                pulse_end = time.time()
-                if pulse_end > timeout:
-                    return 999.0
-
-            pulse_duration = pulse_end - pulse_start
-            # Speed of sound: 34300 cm/s -> distance = (duration * 34300) / 2
-            distance = round(pulse_duration * 17150, 2)
-            return distance
-        except Exception as e:
-            logging.debug(f"Ultrasonic measurement error: {e}")
-            return 999.0
-
-
-class IRSensor:
-    """Infrared digital obstacle/distance sensor (Active LOW / HIGH configurable)."""
-
-    def __init__(self, pin: int, active_low: bool = True):
-        self.pin = pin
-        self.active_low = active_low
-        self.is_initialized = False
-
-    def init_gpio(self):
-        if RPI_GPIO_AVAILABLE:
-            try:
-                GPIO.setup(self.pin, GPIO.IN, pull_up_down=GPIO.PUD_UP)
-                self.is_initialized = True
-            except Exception as e:
-                logging.error(f"Failed to initialize IR GPIO {self.pin}: {e}")
-
-    def is_obstacle_detected(self) -> bool:
-        """Check if an obstacle is detected within threshold."""
-        if not RPI_GPIO_AVAILABLE or not self.is_initialized:
-            return False
-
-        try:
-            val = GPIO.input(self.pin)
-            return (val == 0) if self.active_low else (val == 1)
-        except Exception:
-            return False
+    def distance(self) -> Optional[float]:
+        # The nearer of the last two: a delayed thread or a glancing echo makes a
+        # reading too long, so the shorter one is the safer one to believe.
+        readings = self._readings
+        return min(readings) if readings else None
 
 
-class SensorManager:
-    """Manages all side and front distance sensors for reactive collision avoidance."""
+class RearSensors:
+    """Both rear sensors, sampled in turn on a background thread."""
 
     def __init__(self, config: SensorConfig):
         self.config = config
-        self.left_sonar = UltrasonicSensor(config.left_trig_pin, config.left_echo_pin)
-        self.right_sonar = UltrasonicSensor(config.right_trig_pin, config.right_echo_pin)
-        self.left_ir = IRSensor(config.left_ir_pin)
-        self.right_ir = IRSensor(config.right_ir_pin)
-
-        # Ultrasonic ranging is a busy-wait that can block for tens of milliseconds
-        # per sensor. A background thread refreshes cached distances so the main
-        # control loop only ever performs a non-blocking cache read.
+        self.sensors = [
+            UltrasonicSensor("left", config.rear_left_trig_pin, config.rear_left_echo_pin),
+            UltrasonicSensor("right", config.rear_right_trig_pin, config.rear_right_echo_pin),
+        ]
         self._stop_event = threading.Event()
-        self._sample_thread: Optional[threading.Thread] = None
-        self._distance_lock = threading.Lock()
-        self._left_dist = 999.0
-        self._right_dist = 999.0
+        self._thread: Optional[threading.Thread] = None
+        self._was_blocked = False
 
     def start(self):
-        """Initialize all configured sensors and start the ultrasonic sampler."""
-        if not self.config.enable_sensors:
-            logging.info("External distance sensors are disabled in config.")
+        if GPIO is None:
+            logging.warning("RPi.GPIO not available: reversing is not guarded.")
             return
-
-        if not RPI_GPIO_AVAILABLE:
-            logging.warning("RPi.GPIO not available. Sensors running in mock pass-through mode.")
-            return
-
         try:
-            GPIO.setmode(GPIO.BCM)
             GPIO.setwarnings(False)
-            self.left_sonar.init_gpio()
-            self.right_sonar.init_gpio()
-            self.left_ir.init_gpio()
-            self.right_ir.init_gpio()
-            logging.info("Sensor Manager started with GPIO.")
+            GPIO.setmode(GPIO.BCM)
+            for sensor in self.sensors:
+                sensor.setup()
         except Exception as e:
-            logging.error(f"Error initializing GPIO in SensorManager: {e}")
+            logging.error("Rear sensor GPIO setup failed, reversing is not guarded: %s", e)
             return
-
-        # Start the non-blocking ultrasonic sampler
         self._stop_event.clear()
-        self._sample_thread = threading.Thread(
-            target=self._ultrasonic_loop, name="ultrasonic-sampler", daemon=True
-        )
-        self._sample_thread.start()
-        logging.info(
-            f"Ultrasonic sampler thread started "
-            f"(sweep interval: {self.config.ultrasonic_sample_interval * 1000:.0f} ms)."
-        )
+        self._thread = threading.Thread(target=self._loop, name="rear-sensors", daemon=True)
+        self._thread.start()
 
-    def _ultrasonic_loop(self):
-        """Background sampler: keep cached side distances fresh without blocking the main loop."""
-        interval = self.config.ultrasonic_sample_interval
+    def _loop(self):
+        rounds = 0
+        error_logged = False
         while not self._stop_event.is_set():
-            try:
-                left = self.left_sonar.measure_distance()
-                right = self.right_sonar.measure_distance()
-                with self._distance_lock:
-                    self._left_dist = left
-                    self._right_dist = right
-            except Exception as e:
-                # A single failed sweep must never kill the sampler thread.
-                logging.debug(f"Ultrasonic sweep error: {e}")
-            self._stop_event.wait(interval)
-        logging.info("Ultrasonic sampler thread stopped.")
+            for sensor in self.sensors:
+                try:
+                    sensor.sample()
+                except Exception as e:
+                    if not error_logged:
+                        error_logged = True
+                        logging.warning("Rear sensor (%s) failed: %s", sensor.name, e)
+                # One at a time, with a pause, so neither hears the other's echo.
+                if self._stop_event.wait(self.config.rear_ping_interval_s):
+                    return
+            rounds += 1
+            if rounds == 5:
+                missing = [s.name for s in self.sensors if not s.connected]
+                if missing:
+                    logging.warning("Rear sensor not detected: %s. Reversing is not "
+                                    "guarded there.", ", ".join(missing))
 
-    def _read_distances(self) -> Tuple[float, float]:
-        """Read the most recent cached ultrasonic distances (non-blocking)."""
-        with self._distance_lock:
-            return self._left_dist, self._right_dist
+    def distance_cm(self) -> Optional[float]:
+        """Nearest obstacle behind the car; inf = clear, None = no sensor connected."""
+        distances = [d for d in (s.distance() for s in self.sensors) if d is not None]
+        return min(distances) if distances else None
 
-    def get_obstacle_override(self, base_steering: float, base_throttle: float,
-                              apply_steering_bias: bool = True) -> Tuple[float, float, bool]:
-        """
-        Check side and front distances, adjust steering/throttle if a wall is too close.
-
-        Args:
-            apply_steering_bias: when False, skip the side-wall steering correction and
-                keep only the emergency stop. Manual driving passes False so the
-                operator remains the sole steering authority, while the emergency
-                brake keeps the last word in every driving mode. Defaults to True
-                (autonomous behaviour).
-
-        Returns:
-            adjusted_steering (float): adjusted steering command
-            adjusted_throttle (float): adjusted throttle command
-            is_emergency (bool): True if obstacle requires immediate stop
-        """
-        if not self.config.enable_sensors:
-            return base_steering, base_throttle, False
-
-        left_dist, right_dist = self._read_distances()
-        left_ir_blocked = self.left_ir.is_obstacle_detected()
-        right_ir_blocked = self.right_ir.is_obstacle_detected()
-
-        adjusted_steering = base_steering
-        adjusted_throttle = base_throttle
-        is_emergency = False
-
-        # Emergency stop condition -- always active, in every driving mode.
-        if min(left_dist, right_dist) < self.config.emergency_stop_dist_cm:
-            logging.warning("Emergency proximity threshold triggered!")
-            return 0.0, 0.0, True
-
-        if not apply_steering_bias:
-            return adjusted_steering, adjusted_throttle, is_emergency
-
-        # Left wall proximity push right
-        left_bias = self._wall_bias(left_dist, left_ir_blocked)
-        # Right wall proximity push left
-        right_bias = self._wall_bias(right_dist, right_ir_blocked)
-
-        # Both walls close at once (a narrow corridor): the two corrections point
-        # in opposite directions, and applying them in sequence let the second
-        # one always win -- the car would drift left through every gap. Cancel
-        # them against each other instead, so a symmetric corridor steers straight.
-        if left_bias > 0.0 and right_bias > 0.0:
-            net = (left_bias - right_bias) * 0.8
-            adjusted_steering = float(np.clip(adjusted_steering + net, -1.0, 1.0))
-        elif left_bias > 0.0:
-            adjusted_steering = max(adjusted_steering, left_bias * 0.8)
-        elif right_bias > 0.0:
-            adjusted_steering = min(adjusted_steering, -right_bias * 0.8)
-
-        return adjusted_steering, adjusted_throttle, is_emergency
-
-    def _wall_bias(self, distance: float, ir_blocked: bool) -> float:
-        """
-        How hard to steer away from one wall, in [0.0, 1.0].
-
-        The IR sensor reports a boolean, not a distance, so when it fires but the
-        ultrasonic reading is missing (999.0) the old code computed a bias of
-        (25 - 999) / 25 = -39 and the subsequent max()/min() discarded it -- the
-        IR sensor was effectively dead. Treat a blocked IR as "at the warning
-        threshold" instead, which is the strongest claim it can actually make.
-        """
-        if distance < self.config.side_warning_dist_cm:
-            return (self.config.side_warning_dist_cm - distance) / self.config.side_warning_dist_cm
-        if ir_blocked:
-            return 1.0
-        return 0.0
+    def blocked(self) -> bool:
+        """True when reversing would hit something. Non-blocking."""
+        distance = self.distance_cm()
+        blocked = distance is not None and distance < self.config.rear_stop_cm
+        if blocked and not self._was_blocked:
+            logging.warning("Rear obstacle at %.0f cm: reverse blocked.", distance)
+        self._was_blocked = blocked
+        return blocked
 
     def cleanup(self):
-        """Stop the sampler thread and clean up GPIO resources."""
-        # Stop the sampler first so it cannot touch GPIO pins while they are released.
         self._stop_event.set()
-        if self._sample_thread is not None:
-            self._sample_thread.join(timeout=1.0)
-            self._sample_thread = None
-
-        if RPI_GPIO_AVAILABLE and self.config.enable_sensors:
+        if self._thread is not None:
+            self._thread.join(timeout=1.0)
+            self._thread = None
             try:
                 GPIO.cleanup()
-                logging.info("GPIO cleanup completed.")
             except Exception as e:
-                logging.error(f"Error during GPIO cleanup: {e}")
+                logging.error("Error during GPIO cleanup: %s", e)
+
+
+def _format(distance: Optional[float]) -> str:
+    if distance is None:
+        return "not connected"
+    return "clear" if math.isinf(distance) else f"{distance:5.1f} cm"
+
+
+if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO, format="%(message)s")
+    rear = RearSensors(SensorConfig())
+    rear.start()
+    try:
+        while GPIO is not None:
+            time.sleep(0.3)
+            left, right = (_format(s.distance()) for s in rear.sensors)
+            print(f"left: {left:>13} | right: {right:>13} | "
+                  f"{'BLOCKED' if rear.blocked() else 'ok'}")
+    except KeyboardInterrupt:
+        pass
+    finally:
+        rear.cleanup()
