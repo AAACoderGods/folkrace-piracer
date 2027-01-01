@@ -16,7 +16,7 @@ This project is an autonomous line-following and road perception control system 
 - **`main.py`**: System main control loop entry (supports frame rate control, keyboard/system signal safe interrupt exit, and debug window visualization).
 - **`streamer.py`**: Standard-library MJPEG web streamer, plus the HTTP control API for the debug console (no extra pip dependencies).
 - **`webcontrol.py`**: Remote debug state machine and the tunable-parameter whitelist. Thread-safe, touches no hardware, and is the single authority on permissions and value validation.
-- **`start_module.py`**: Referee start module (START / KILL inputs, 5 s start delay).
+- **`start_module.py`**: Referee start module (START / KILL inputs).
 - **`webui.py`**: The debug console page (HTML/CSS/JS). Renders only the tabs that the launch flags permit.
 
 ---
@@ -83,7 +83,8 @@ python3 main.py
 | `AppConfig.target_loop_hz` | `30` | Main loop rate |
 
 **Referee start module**: set `StartModuleConfig.enable = True` when the event requires it.
-The car waits for START, then for the 5 s the rules ask for (`start_delay_s`). A stop halts
+The car waits for START and goes at once, as Robot-SM (Chalmers) allows; set `start_delay_s`
+to 5.0 for events with Robotex rules. A stop halts
 it at once; starting again needs a power cycle of the module and a restart of the program.
 It holds the car in every driving mode, manual included, and also when it is not wired.
 

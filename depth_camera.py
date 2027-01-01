@@ -659,7 +659,11 @@ class DepthCamera:
             return None
 
         try:
-            disparity = aligned_disparity(frame, self.config)
+            # Only what measure_obstacle_mm() looks at, cells for the upright test included.
+            top = (int(MATCH_H // _CELL * self.config.obstacle_top_ratio)
+                   - max(_UPRIGHT_STEPS)) * _CELL
+            bottom = int(MATCH_H // _CELL * self.config.obstacle_bottom_ratio) * _CELL
+            disparity = aligned_disparity(frame, self.config, rows=(top, bottom))
         except Exception as e:
             logging.debug("stereo: SGBM failed: %s", e)
             return None

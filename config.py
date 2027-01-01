@@ -386,7 +386,8 @@ class VisionConfig:
 
     # Car physical dimensions (in centimeters)
     car_width_cm: float = 15.0
-    track_width_cm: float = 60.0
+    # Robot-SM: usually 5 x the 15 cm class width, never below 3 x.
+    track_width_cm: float = 75.0
 
     # Draw the overlay. main.py turns this on by itself for the stream and the window.
     show_debug_window: bool = False
@@ -443,8 +444,8 @@ class StartModuleConfig:
     # BCM numbers, header pins in brackets. Power the module from 3.3 V (17), not 5 V.
     start_pin: int = 17     # (11)
     kill_pin: int = 27      # (13); -1 when the KILL wire is not connected
-    # Folkrace rules: moving earlier than 5 s after the start signal is a false start.
-    start_delay_s: float = 5.0
+    # Robot-SM (Chalmers) lets robots go on the signal. Robotex rules ask for 5.0.
+    start_delay_s: float = 0.0
 
 
 @dataclass
@@ -489,7 +490,8 @@ class OLEDConfig:
     OLED display settings for PiRacer Pro onboard screen.
     Shows CPU, memory usage, and car speed.
     """
-    enable_oled: bool = True
+    # Off: one refresh blocks the I2C bus, which the steering servo shares.
+    enable_oled: bool = False
     width: int = 128
     height: int = 64
     i2c_address: int = 0x3C  # Default I2C address for SSD1306

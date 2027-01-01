@@ -15,7 +15,7 @@ After removing both, distance is simply
     depth_mm = stereo_scale_mm_px * (MATCH_W / stereo_width) / disparity
 """
 
-from typing import Optional
+from typing import Optional, Tuple
 
 import numpy as np
 
@@ -57,12 +57,14 @@ def split_eyes(frame: np.ndarray, swap_eyes: bool = False):
 
 
 def aligned_disparity(frame: np.ndarray, config,
-                      num_disparities: Optional[int] = None) -> np.ndarray:
+                      num_disparities: Optional[int] = None,
+                      rows: Tuple[int, int] = (0, MATCH_H)) -> np.ndarray:
     """
     Match one side-by-side frame. `config` is a DepthCameraConfig.
 
     Returns a MATCH_H x MATCH_W float32 map of disparity relative to infinity, so
     it is proportional to 1/distance. 0 = at or beyond infinity, NaN = no match.
+    Only `rows` (first, last + 1) are matched; the others are NaN. Time scales with them.
     """
     size = (MATCH_W, MATCH_H)
     left, right = (cv2.cvtColor(cv2.resize(eye, size, interpolation=cv2.INTER_AREA),
@@ -82,7 +84,8 @@ def aligned_disparity(frame: np.ndarray, config,
     # SGBM never matches the first numDisparities columns. Unpadded, that would
     # blind the left part of the picture.
     count = max(16, int(num_disparities or config.stereo_num_disparities) // 16 * 16)
-    left, right = (cv2.copyMakeBorder(eye, 0, 0, count, 0, cv2.BORDER_REPLICATE)
+    top, bottom = max(0, rows[0]), min(MATCH_H, rows[1])
+    left, right = (cv2.copyMakeBorder(eye[top:bottom], 0, 0, count, 0, cv2.BORDER_REPLICATE)
                    for eye in (left, right))
     block = max(3, int(config.stereo_block_size) | 1)
     matcher = cv2.StereoSGBM_create(
@@ -102,4 +105,8 @@ def aligned_disparity(frame: np.ndarray, config,
     # one eye only, and what SGBM finds in the replicated border is fiction.
     matched_x = np.arange(MATCH_W) - raw / 16.0
     disparity[(raw <= 0) | (matched_x < 0) | (matched_x >= MATCH_W - preshift)] = np.nan
-    return disparity
+    if (top, bottom) == (0, MATCH_H):
+        return disparity
+    full = np.full((MATCH_H, MATCH_W), np.nan, dtype=np.float32)
+    full[top:bottom] = disparity
+    return full

@@ -25,6 +25,8 @@ try:
 except ImportError:
     SERVOKIT_AVAILABLE = False
 
+_SLOPE_FILTER_S = 0.1
+
 
 class PIDController:
     """
@@ -43,11 +45,13 @@ class PIDController:
         self.config = config
         self.prev_error = 0.0
         self.integral = 0.0
+        self.slope = 0.0
         self.last_time = time.monotonic()
 
     def reset(self):
         self.prev_error = 0.0
         self.integral = 0.0
+        self.slope = 0.0
         self.last_time = time.monotonic()
 
     def compute(self, error: float) -> float:
@@ -68,7 +72,10 @@ class PIDController:
         i_term = ki * self.integral
 
         # Derivative term
-        d_term = kd * ((error - self.prev_error) / dt)
+        # Low-passed: the same pixel noise divided by a 30 FPS dt is six times the slope
+        # it is at 5 FPS, and would reach the servo as jitter.
+        self.slope += ((error - self.prev_error) / dt - self.slope) * dt / (_SLOPE_FILTER_S + dt)
+        d_term = kd * self.slope
 
         # Output calculation
         output = p_term + i_term + d_term

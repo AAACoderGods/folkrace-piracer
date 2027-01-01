@@ -118,14 +118,12 @@ class DepthGuard:
         self._samples = []
         self._attempts = 0
         self._clear_streak = 0
-        self._last_frame = None
+        self.last_frame = None
         self._last_fresh = 0.0
         self._last_log_ts = float("-inf")
-        # Latest reading and coarse map, kept for the web console. Both are
-        # refreshed on every call so the page shows this frame's numbers rather
-        # than a stale one; None means "no usable depth right now".
+        # Latest reading, also shown on the web console; None means "no usable depth
+        # right now". The map behind it is in last_frame.
         self.last_distance_mm = None
-        self.grid = None
 
     def interrupt(self):
         """The reverse was blocked from behind: wait and try again, at no cost."""
@@ -149,12 +147,14 @@ class DepthGuard:
 
         # The sampler hands out the same array until it has a new one, and judging
         # one frame three times is not a re-check.
-        fresh = depth_frame is not None and depth_frame is not self._last_frame
+        fresh = depth_frame is not None and depth_frame is not self.last_frame
         if fresh:
-            self._last_frame = depth_frame
+            self.last_frame = depth_frame
             self._last_fresh = now
-        self.grid = self.camera.depth_grid(depth_frame)
-        distance = self.last_distance_mm = self.camera.measure_obstacle_mm(depth_frame)
+            self.last_distance_mm = self.camera.measure_obstacle_mm(depth_frame)
+        elif depth_frame is None:
+            self.last_distance_mm = None
+        distance = self.last_distance_mm
         too_close = distance is not None and distance < self.config.emergency_stop_mm
 
         if not autonomous or not self.config.recovery_enable:
@@ -279,6 +279,11 @@ def parse_args() -> argparse.Namespace:
 def main():
     global running
 
+    if cv2 is not None:
+        # Leave two of the four cores to the camera and the control loop. Stereo
+        # matching would otherwise take all of them ten times a second.
+        cv2.setNumThreads(2)
+
     # Configure logging
     logging.basicConfig(
         level=logging.INFO,
@@ -401,6 +406,8 @@ def main():
         max_frame_errors = config.max_consecutive_frame_errors
         consecutive_errors = 0
         was_allowed = False
+        depth_grid, depth_grid_ts = None, 0.0
+        wait_s = work_s = 0.0           # Waiting for the camera / everything else.
 
         while running:
             loop_start = time.time()
@@ -417,6 +424,11 @@ def main():
             try:
                 # 1. Capture camera frame
                 frame = camera.capture_frame()
+                captured = time.time()
+
+                # Drawing and encoding cost more than driving: only when watched.
+                draw = config.show_window or (streamer is not None and streamer.wants_frame())
+                config.vision.show_debug_window = draw
 
                 # 2. Vision perception: process road condition & calculate steering offset
                 error, detected, debug_frame = perception.process_frame(frame)
@@ -495,11 +507,15 @@ def main():
                 if depth_guard is not None:
                     nearest = depth_guard.last_distance_mm
                     telemetry["depth_mm"] = round(nearest, 1) if nearest is not None else None
-                    telemetry["depth_grid"] = depth_guard.grid
+                    if (streamer is not None and streamer.output.viewers > 0
+                            and captured - depth_grid_ts >= 0.5):
+                        depth_grid_ts = captured
+                        depth_grid = depth_camera.depth_grid(depth_guard.last_frame)
+                    telemetry["depth_grid"] = depth_grid
                 remote.publish_telemetry(telemetry)
 
                 # 8. Compose telemetry visual frame for GUI and/or Web Stream
-                visual_output_frame = debug_frame if debug_frame is not None else frame
+                visual_output_frame = debug_frame if draw else None
                 if visual_output_frame is not None and cv2 is not None:
                     overlay_text = f"FPS: {current_fps:.1f} | Steer: {steering:+.2f} | Thr: {throttle:.2f}"
                     if side_guide is not None:
@@ -533,16 +549,23 @@ def main():
 
                 # FPS calculation (only counts fully processed frames)
                 frame_count += 1
+                wait_s += captured - loop_start
+                work_s += time.time() - captured
                 elapsed_fps = time.time() - fps_start_time
                 if elapsed_fps >= 1.0:
                     current_fps = frame_count / elapsed_fps
+                    logging.info(f"Running @ {current_fps:.1f} FPS | Steer: {steering:+.2f} | "
+                                 f"Throttle: {throttle:.2f} | per frame: camera wait "
+                                 f"{wait_s / frame_count * 1000:.0f} ms, decode "
+                                 f"{camera.decode_ms:.0f} ms, work {work_s / frame_count * 1000:.0f} ms")
                     frame_count = 0
+                    wait_s = work_s = 0.0
                     fps_start_time = time.time()
-                    logging.info(f"Running @ {current_fps:.1f} FPS | Steer: {steering:+.2f} | Throttle: {throttle:.2f}")
 
             except Exception as e:
                 # A single dropped frame must not end the run — only sustained failure should.
                 consecutive_errors += 1
+                vehicle.stop()      # Do not keep driving on the last command.
                 logging.error(f"Frame processing error ({consecutive_errors}/{max_frame_errors}): {e}", exc_info=True)
                 if consecutive_errors >= max_frame_errors:
                     logging.error("Persistent frame errors detected. Stopping vehicle for safety.")

@@ -16,7 +16,7 @@
 - **`main.py`**：系统主控制循环入口（支持帧率控制、键盘/系统信号安全中断退出以及调试窗口可视化）。
 - **`streamer.py`**：基于标准库的 MJPEG 网页推流，以及调试控制台的 HTTP 控制 API（无需额外 pip 依赖）。
 - **`webcontrol.py`**：远程调试状态机与可调参数白名单。线程安全、不触碰硬件，是权限判定与参数校验的唯一权威。
-- **`start_module.py`**：裁判发车模块（START / KILL 输入，发车延迟 5 秒）。
+- **`start_module.py`**：裁判发车模块（START / KILL 输入）。
 - **`webui.py`**：调试控制台页面（HTML/CSS/JS）。只渲染启动参数所允许的标签页。
 
 ---
@@ -81,7 +81,7 @@ python3 main.py
 | `AppConfig.target_loop_hz` | `30` | 主循环频率 |
 
 **裁判发车模块（Start Module）**：比赛要求时把 `StartModuleConfig.enable` 设为 `True`。车会等
-START 信号，再按规则延迟 5 秒（`start_delay_s`）才动；收到停止信号立刻停车，之后要给模块断电并重启程序
+START 信号，收到就走（Robot-SM 的规则）；Robotex 规则的比赛要把 `start_delay_s` 设为 5.0。收到停止信号立刻停车，之后要给模块断电并重启程序
 才能再次发车。开启后所有驾驶模式都受它控制，包括手动。没接线时车不会动。
 
 接线（括号内为物理脚）：VCC → **3.3V (17)**，GND → (9)，START → `GPIO 17` (11)，KILL → `GPIO 27` (13)。

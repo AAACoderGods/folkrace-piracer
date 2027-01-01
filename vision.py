@@ -42,8 +42,8 @@ class RoadPerception:
         """
         Preprocess ROI to extract track masks and edge maps.
         Returns:
-            binary_mask (np.ndarray): Binary representation of lines/track.
-            edge_map (np.ndarray): Canny edge map for boundary detection.
+            binary_mask: Binary representation of lines/track; None in edge_contours mode.
+            edge_map: Canny edge map for boundary detection; None in the other modes.
         """
         if cv2 is None:
             mask = np.ones((roi.shape[0], roi.shape[1]), dtype=np.uint8) * 255
@@ -53,15 +53,16 @@ class RoadPerception:
         blurred = cv2.GaussianBlur(roi, (5, 5), 0)
         gray = cv2.cvtColor(blurred, cv2.COLOR_BGR2GRAY)
 
-        # 2. Extract edge map using Canny (Adaptive gradient for dark track / dark wall)
-        v = np.median(gray)
-        auto_canny_low = int(max(20, 0.66 * v))
-        auto_canny_high = int(min(220, 1.33 * v))
-        canny_low = min(self.config.canny_threshold1, auto_canny_low)
-        canny_high = max(self.config.canny_threshold2, auto_canny_high)
-        edges = cv2.Canny(gray, canny_low, canny_high)
+        if self.config.detection_mode == "edge_contours":
+            # Canny (Adaptive gradient for dark track / dark wall)
+            v = np.median(gray)
+            auto_canny_low = int(max(20, 0.66 * v))
+            auto_canny_high = int(min(220, 1.33 * v))
+            canny_low = min(self.config.canny_threshold1, auto_canny_low)
+            canny_high = max(self.config.canny_threshold2, auto_canny_high)
+            return None, cv2.Canny(gray, canny_low, canny_high)
 
-        # 3. Extract mask based on detection mode
+        # 2. Extract mask based on detection mode
         if self.config.detection_mode == "lane_line":
             # Detect bright/white or yellow guide line
             hsv = cv2.cvtColor(blurred, cv2.COLOR_BGR2HSV)
@@ -84,16 +85,19 @@ class RoadPerception:
             )
 
         else:
-            # 'edge_contours' mode: Adaptive thresholding + edge morphological combination
-            # Handles non-uniform indoor lighting much better than global Otsu
-            adaptive = cv2.adaptiveThreshold(
-                gray, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
-                cv2.THRESH_BINARY_INV, 15, 3
-            )
-            kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3))
-            mask = cv2.morphologyEx(adaptive, cv2.MORPH_CLOSE, kernel)
+            return self._adaptive_mask(gray), None
 
-        return mask, edges
+        return mask, None
+
+    @staticmethod
+    def _adaptive_mask(gray: np.ndarray) -> np.ndarray:
+        """Handles non-uniform indoor lighting much better than global Otsu."""
+        adaptive = cv2.adaptiveThreshold(
+            gray, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
+            cv2.THRESH_BINARY_INV, 15, 3
+        )
+        kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3))
+        return cv2.morphologyEx(adaptive, cv2.MORPH_CLOSE, kernel)
 
     def process_frame(self, frame: np.ndarray) -> Tuple[float, bool, Optional[np.ndarray]]:
         """
@@ -130,11 +134,10 @@ class RoadPerception:
                 slice_edges = edges[slice_y1:slice_y2, :]
 
                 # Find all non-zero edge pixel coordinates
-                edge_points = np.where(slice_edges > 0)
-                if len(edge_points[1]) > 10:
-                    xs = edge_points[1]
-                    left_boundary = np.min(xs)
-                    right_boundary = np.max(xs)
+                if cv2.countNonZero(slice_edges) > 10:
+                    xs = np.flatnonzero(slice_edges.any(axis=0))
+                    left_boundary = xs[0]
+                    right_boundary = xs[-1]
 
                     # If left and right boundaries are separated by a plausible road width
                     if (right_boundary - left_boundary) > (roi_w * 0.2):
@@ -164,6 +167,9 @@ class RoadPerception:
 
         # Mode B: Centroid / Lane Line Moment Scanning
         if not slice_centers and cv2 is not None:
+            if mask is None:
+                mask = self._adaptive_mask(
+                    cv2.cvtColor(cv2.GaussianBlur(roi, (5, 5), 0), cv2.COLOR_BGR2GRAY))
             for i in range(num_slices):
                 slice_y1 = i * slice_height
                 slice_y2 = (i + 1) * slice_height

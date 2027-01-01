@@ -9,6 +9,7 @@ import os
 import re
 import threading
 import time
+from typing import Optional
 
 import numpy
 import numpy as np
@@ -29,6 +30,8 @@ except ImportError:
 # and 3840x1080 / 2560x720 (3.56). A single-lens camera is 4:3 (1.33) or 16:9
 # (1.78), so 2.2 separates them without touching any normal footage.
 _STEREO_ASPECT_THRESHOLD = 2.2
+
+_FRAME_TIMEOUT_S = 0.5
 
 # Where the kernel ties a /dev/videoN node to the bus it hangs off. Used to keep
 # CSI / codec nodes out of the V4L2 candidate list: on a Pi with no CSI module
@@ -136,6 +139,15 @@ class Camera:
         # 视差解出来的距离全错。
         self._raw_frame = None
         self._raw_lock = threading.Lock()
+        # V4L2 frames are read and decoded on their own thread: the driver queues a few
+        # frames, and a control loop that reads them itself steers on old pictures.
+        self._new_frame = threading.Condition(self._raw_lock)
+        self._frame_count = 0
+        self._frames_used = 0
+        self._reader: Optional[threading.Thread] = None
+        self._reader_stop = threading.Event()
+        self._half_decode = False
+        self.decode_ms = 0.0
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -367,6 +379,10 @@ class Camera:
                 self._release_cap()
                 return False
             self._remember_raw(test_frame)
+            self._try_half_decode(test_frame)
+            self._reader_stop.clear()
+            self._reader = threading.Thread(target=self._read_loop, name="camera", daemon=True)
+            self._reader.start()
 
             self.is_running = True
             logging.info("✅ OpenCV VideoCapture (%s) started at %dx%d @ %dfps using %s.",
@@ -378,7 +394,60 @@ class Camera:
             self._release_cap()
             return False
 
+    def _try_half_decode(self, full: np.ndarray):
+        """
+        Decode the JPEGs straight to half size when the eyes are at least twice as wide
+        as needed. The module delivers 2560x1080 and nothing downstream uses more than
+        640 pixels per eye, while decoding the rest is the largest cost per frame.
+        """
+        if full.ndim != 3 or full.shape[1] // 2 < 2 * self.width:
+            return
+        try:
+            self.cap.set(cv2.CAP_PROP_CONVERT_RGB, 0)
+            self._half_decode = True
+            frame = self._read_device()
+            if frame is not None and frame.shape[1] == full.shape[1] // 2:
+                self._remember_raw(frame)
+                logging.info("Camera: decoding %dx%d frames at half size.",
+                             full.shape[1], full.shape[0])
+                return
+        except Exception as e:
+            logging.debug("Camera: half size decoding failed: %s", e)
+        self._half_decode = False
+        self.cap.set(cv2.CAP_PROP_CONVERT_RGB, 1)
+        logging.info("Camera: half size decoding is not available, using full frames.")
+
+    def _read_device(self):
+        """One BGR frame from the device, or None."""
+        if not self.cap.grab():             # Waits for the camera...
+            return None
+        started = time.monotonic()          # ...so only the decoding is timed.
+        ok, frame = self.cap.retrieve()
+        if not ok or frame is None:
+            return None
+        if self._half_decode:
+            frame = cv2.imdecode(frame.reshape(-1), cv2.IMREAD_REDUCED_COLOR_2)
+        self.decode_ms = (time.monotonic() - started) * 1000.0
+        return frame
+
+    def _read_loop(self):
+        while not self._reader_stop.is_set():
+            try:
+                frame = self._read_device()
+            except Exception as e:
+                logging.debug("Camera: read failed: %s", e)
+                frame = None
+            if frame is None:
+                self._reader_stop.wait(0.05)
+                continue
+            self._remember_raw(frame)
+
     def _release_cap(self):
+        if self._reader is not None:
+            self._reader_stop.set()
+            self._reader.join()     # Releasing the device under a running read crashes.
+            self._reader = None
+        self._half_decode = False
         if self.cap is not None:
             try:
                 self.cap.release()
@@ -420,10 +489,14 @@ class Camera:
                 logging.warning(f"Error capturing from Picamera2: {e}")
 
         elif self.cap is not None and self.cap.isOpened():
-            ret, frame = self.cap.read()
-            if ret and frame is not None:
-                # 同上：深度相机要的是拆分前的完整双目帧。
-                self._remember_raw(frame)
+            with self._new_frame:
+                if not self._new_frame.wait_for(
+                        lambda: self._frame_count != self._frames_used, _FRAME_TIMEOUT_S):
+                    # Never fall through to the synthetic road below while driving.
+                    raise RuntimeError("no new camera frame")
+                self._frames_used = self._frame_count
+                frame = self._raw_frame
+            if frame is not None:
                 # Split *before* resizing: the kept eye should be resized on its
                 # own. Resizing first would squash the pair and then halve it,
                 # leaving a half-width, half-height eye.
@@ -478,8 +551,10 @@ class Camera:
         """Cache the raw frame for latest_stereo_frame()."""
         if frame is None:
             return
-        with self._raw_lock:
+        with self._new_frame:
             self._raw_frame = frame
+            self._frame_count += 1
+            self._new_frame.notify_all()
 
     def stop(self):
         """Stop and release camera resources."""

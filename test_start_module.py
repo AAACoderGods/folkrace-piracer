@@ -30,7 +30,7 @@ class StartModuleTests(unittest.TestCase):
         patcher = patch.object(start_module, "GPIO", self.gpio)
         patcher.start()
         self.addCleanup(patcher.stop)
-        self.cfg = StartModuleConfig(enable=True)
+        self.cfg = StartModuleConfig(enable=True, start_delay_s=5.0)
         self.now = 100.0
         self.module = StartModule(self.cfg)
         self.module.start()

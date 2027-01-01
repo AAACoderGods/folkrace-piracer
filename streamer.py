@@ -31,6 +31,7 @@ class StreamingOutput:
         self.frame: Optional[bytes] = None
         self.buffer = io.BytesIO()
         self.condition = threading.Condition()
+        self.viewers = 0
 
     def write(self, frame_bytes: bytes):
         with self.condition:
@@ -134,6 +135,8 @@ class StreamingHandler(server.BaseHTTPRequestHandler):
             self.send_header('Pragma', 'no-cache')
             self.send_header('Content-Type', 'multipart/x-mixed-replace; boundary=FRAME')
             self.end_headers()
+            with self.output.condition:
+                self.output.viewers += 1
             try:
                 while True:
                     with self.output.condition:
@@ -148,6 +151,9 @@ class StreamingHandler(server.BaseHTTPRequestHandler):
                         self.wfile.write(b'\r\n')
             except Exception as e:
                 logging.debug(f"Streaming client disconnected: {e}")
+            finally:
+                with self.output.condition:
+                    self.output.viewers -= 1
         else:
             # send_error() writes its own terminating blank line; a following
             # end_headers() would append a stray CRLF into the body.
@@ -252,6 +258,12 @@ class WebStreamer:
         except Exception as e:
             logging.error(f"Failed to start WebStreamer on {self.host}:{self.port} - {e}")
             self.server = None
+
+    def wants_frame(self) -> bool:
+        """True when somebody is watching and the next frame is due."""
+        return (self.is_running and self.output.viewers > 0
+                and (self._last_frame_ts is None
+                     or time.monotonic() - self._last_frame_ts >= self._min_frame_interval))
 
     def update_frame(self, frame: np.ndarray):
         """

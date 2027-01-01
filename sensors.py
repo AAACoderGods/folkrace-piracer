@@ -129,6 +129,7 @@ class RearSensors:
 
     def _loop(self):
         rounds = 0
+        idle_s = 0.0
         error_logged = False
         while not self._stop_event.is_set():
             for sensor in self.sensors:
@@ -141,9 +142,16 @@ class RearSensors:
                 # One at a time, with a pause, so neither hears the other's echo.
                 if self._stop_event.wait(self.config.rear_ping_interval_s):
                     return
+            if idle_s and any(s.connected for s in self.sensors):
+                idle_s = 0.0
+            if idle_s and self._stop_event.wait(idle_s):
+                return
             rounds += 1
             if rounds == 5:
                 missing = [s.name for s in self.sensors if not s.connected]
+                if len(missing) == len(self.sensors):
+                    # Waiting for answers costs CPU time. Look again now and then only.
+                    idle_s = 1.0
                 if missing:
                     logging.warning("Rear sensor not detected: %s. Reversing is not "
                                     "guarded there.", ", ".join(missing))
