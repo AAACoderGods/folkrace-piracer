@@ -16,6 +16,7 @@ This project is an autonomous line-following and road perception control system 
 - **`main.py`**: System main control loop entry (supports frame rate control, keyboard/system signal safe interrupt exit, and debug window visualization).
 - **`streamer.py`**: Standard-library MJPEG web streamer, plus the HTTP control API for the debug console (no extra pip dependencies).
 - **`webcontrol.py`**: Remote debug state machine and the tunable-parameter whitelist. Thread-safe, touches no hardware, and is the single authority on permissions and value validation.
+- **`start_module.py`**: Referee start module (START / KILL inputs, 5 s start delay).
 - **`webui.py`**: The debug console page (HTML/CSS/JS). Renders only the tabs that the launch flags permit.
 
 ---
@@ -77,8 +78,18 @@ python3 main.py
 | `VisionConfig.detection_mode` | `"edge_contours"` | Track perception mode |
 | `DepthCameraConfig.enable_depth` | `True` | Forward ranging, emergency stop and recovery |
 | `SideGuideConfig.enable` | `False` | Left/right stereo steering guidance |
+| `StartModuleConfig.enable` | `False` | Referee start module, see below |
 | `AppConfig.show_window` | `False` | Local OpenCV window |
 | `AppConfig.target_loop_hz` | `30` | Main loop rate |
+
+**Referee start module**: set `StartModuleConfig.enable = True` when the event requires it.
+The car waits for START, then for the 5 s the rules ask for (`start_delay_s`). A stop halts
+it at once; starting again needs a power cycle of the module and a restart of the program.
+It holds the car in every driving mode, manual included, and also when it is not wired.
+
+Wiring (header pins in brackets): VCC to **3.3 V (17)**, GND to (9), START to `GPIO 17` (11),
+KILL to `GPIO 27` (13). **Not 5 V**: the outputs would then be 5 V and damage the Pi.
+`python3 start_module.py` shows the live levels.
 
 ### 1. LAN Web Real-time Streaming Mode (Recommended: View directly in computer/mobile browser)
 Set `StreamConfig.enable_stream = True`, run the program, then open this on the same

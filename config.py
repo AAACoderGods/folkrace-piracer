@@ -398,8 +398,8 @@ class ControlConfig:
     kp: float = 0.65
     ki: float = 0
     kd: float = 0.2
-    base_throttle: float = 0.3
-    max_throttle: float = 0.5
+    base_throttle: float = 0.2
+    max_throttle: float = 0.3
     min_throttle: float = 0.22
     throttle_deadband: float = 0.18
     turn_slowdown_factor: float = 0.06
@@ -434,6 +434,17 @@ class SensorConfig:
     rear_stop_cm: float = 20.0
     # Pause between pings, long enough for the previous echo to die out.
     rear_ping_interval_s: float = 0.06
+
+
+@dataclass
+class StartModuleConfig:
+    """Referee start module, see start_module.py. Enabled, the car waits for its signal."""
+    enable: bool = False
+    # BCM numbers, header pins in brackets. Power the module from 3.3 V (17), not 5 V.
+    start_pin: int = 17     # (11)
+    kill_pin: int = 27      # (13); -1 when the KILL wire is not connected
+    # Folkrace rules: moving earlier than 5 s after the start signal is a false start.
+    start_delay_s: float = 5.0
 
 
 @dataclass
@@ -493,6 +504,7 @@ class AppConfig:
     vision: VisionConfig = field(default_factory=VisionConfig)
     control: ControlConfig = field(default_factory=ControlConfig)
     sensor: SensorConfig = field(default_factory=SensorConfig)
+    start_module: StartModuleConfig = field(default_factory=StartModuleConfig)
     stream: StreamConfig = field(default_factory=StreamConfig)
     remote: RemoteConfig = field(default_factory=RemoteConfig)
     oled: OLEDConfig = field(default_factory=OLEDConfig)

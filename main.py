@@ -18,6 +18,7 @@ from side_guide import SideGuide
 from vision import RoadPerception
 from controller import VehicleController
 from sensors import RearSensors
+from start_module import StartModule
 from streamer import WebStreamer
 from webcontrol import RemoteState, reverse_engage_throttle, SOURCE_AUTO, SOURCE_MANUAL, SOURCE_PAUSED
 from oled import OLEDDisplay
@@ -314,6 +315,7 @@ def main():
                  f"(backend: {config.depth.backend}, device: {config.depth.uvc_device})")
     logging.info(f" Stereo Side Guidance: {config.side_guide.enable}")
     logging.info(f" Web Live Tuning: {config.remote.allow_tuning} | Web Manual Control: {config.remote.allow_manual}")
+    logging.info(f" Start Module: {config.start_module.enable}")
     logging.info(f" OLED Display: {config.oled.enable_oled}")
     logging.info("=" * 50)
 
@@ -364,6 +366,7 @@ def main():
     perception = RoadPerception(config.vision)
     vehicle = VehicleController(config.control)
     rear_sensors = RearSensors(config.sensor)
+    start_module = StartModule(config.start_module)
     # Always constructed: without a streamer it is inert (resolve() returns None on
     # every frame), so the main loop never needs an "if remote is not None" branch.
     remote = RemoteState(config, config.remote)
@@ -384,6 +387,7 @@ def main():
             side_guide.start()
         vehicle.start()
         rear_sensors.start()
+        start_module.start()
         if streamer is not None:
             streamer.start()
         oled.start()
@@ -396,9 +400,19 @@ def main():
 
         max_frame_errors = config.max_consecutive_frame_errors
         consecutive_errors = 0
+        was_allowed = False
 
         while running:
             loop_start = time.time()
+
+            # 0. Referee start module. Checked before the camera, so that a stop still
+            #    works when frames fail.
+            may_move = start_module.poll()
+            if not may_move:
+                vehicle.stop()
+            elif not was_allowed:
+                vehicle.reset_pid()     # Forget what was seen while waiting.
+            was_allowed = may_move
 
             try:
                 # 1. Capture camera frame
@@ -429,11 +443,14 @@ def main():
                     remote, vehicle, auto_steering, auto_throttle
                 )
 
+                if not may_move:
+                    steering, throttle = 0.0, 0.0
+
                 # 5. Depth guard (front): speed limit, emergency stop, recovery.
                 is_emergency = False
                 if depth_guard is not None:
                     steering, throttle, is_emergency = depth_guard.apply(
-                        steering, throttle, autonomous=(drive_source == SOURCE_AUTO))
+                        steering, throttle, autonomous=may_move and drive_source == SOURCE_AUTO)
 
                 # 5b. Rear sensors have the last word on reversing, in every mode,
                 #     including the reverse the depth guard just asked for.
@@ -445,7 +462,7 @@ def main():
                         depth_guard.interrupt()
 
                 # 6. Apply actuator commands
-                if is_emergency:
+                if is_emergency or not may_move:
                     vehicle.stop()
                 else:
                     vehicle.set_drive(steering, throttle)
@@ -495,6 +512,9 @@ def main():
                     cv2.putText(visual_output_frame, overlay_text, (20, visual_output_frame.shape[0] - 20),
                                 cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 0), 2)
                     draw_mode_banner(visual_output_frame, drive_source)
+                    if not may_move:
+                        cv2.putText(visual_output_frame, f"START MODULE: {start_module.state.upper()}",
+                                    (20, 115), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 200, 255), 2)
                     if depth_guard is not None and depth_guard.state != DepthGuard.CLEAR:
                         cv2.putText(visual_output_frame, f"OBSTACLE: {depth_guard.state.upper()}",
                                     (20, 80), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 0, 255), 2)

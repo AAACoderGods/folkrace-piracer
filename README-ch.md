@@ -16,6 +16,7 @@
 - **`main.py`**：系统主控制循环入口（支持帧率控制、键盘/系统信号安全中断退出以及调试窗口可视化）。
 - **`streamer.py`**：基于标准库的 MJPEG 网页推流，以及调试控制台的 HTTP 控制 API（无需额外 pip 依赖）。
 - **`webcontrol.py`**：远程调试状态机与可调参数白名单。线程安全、不触碰硬件，是权限判定与参数校验的唯一权威。
+- **`start_module.py`**：裁判发车模块（START / KILL 输入，发车延迟 5 秒）。
 - **`webui.py`**：调试控制台页面（HTML/CSS/JS）。只渲染启动参数所允许的标签页。
 
 ---
@@ -75,8 +76,16 @@ python3 main.py
 | `VisionConfig.detection_mode` | `"edge_contours"` | 赛道感知模式 |
 | `DepthCameraConfig.enable_depth` | `True` | 前方测距、急停和自动脱困 |
 | `SideGuideConfig.enable` | `False` | 双目左右远近辅助转向 |
+| `StartModuleConfig.enable` | `False` | 裁判发车模块，见下方说明 |
 | `AppConfig.show_window` | `False` | 本地 OpenCV 窗口 |
 | `AppConfig.target_loop_hz` | `30` | 主循环频率 |
+
+**裁判发车模块（Start Module）**：比赛要求时把 `StartModuleConfig.enable` 设为 `True`。车会等
+START 信号，再按规则延迟 5 秒（`start_delay_s`）才动；收到停止信号立刻停车，之后要给模块断电并重启程序
+才能再次发车。开启后所有驾驶模式都受它控制，包括手动。没接线时车不会动。
+
+接线（括号内为物理脚）：VCC → **3.3V (17)**，GND → (9)，START → `GPIO 17` (11)，KILL → `GPIO 27` (13)。
+**不要接 5V**，否则输出也是 5V，会烧坏树莓派。用 `python3 start_module.py` 查看实时电平。
 
 ### 1. 局域网 Web 实时流模式（推荐：直接在电脑/手机浏览器中查看）
 把 `StreamConfig.enable_stream` 设为 `True` 后启动，再用与树莓派同一 Wi-Fi 的设备打开：
